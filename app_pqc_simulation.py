@@ -1722,7 +1722,7 @@ with tab2:
         },
     }
 
-    SHOW_TAB_2B = False  # Đổi thành True để bật lại mô phỏng 2B (Module-Lattice White-Box)
+    SHOW_TAB_2B = True  # Đổi thành False để ẩn mô phỏng 2B (Module-Lattice White-Box)
     if SHOW_TAB_2B:
         sub_tab_mitm, sub_tab_wb = st.tabs([
             "2A. Kịch bản MITM (ML-KEM vs ML-DSA)",
@@ -2092,10 +2092,10 @@ with tab2:
                 wb = st.session_state["whitebox_result"]
                 p = wb["params"]
                 w1, w2, w3, w4 = st.columns(4)
-                w1.metric("Ma trận lưới A", f"{p['k']} x {p['l']}", delta=f"{wb['dsa_name']} (q=8,380,417)")
-                w2.metric("Số vòng lặp kappa", f"{wb['total_attempts']} lượt", delta=f"{wb['aborts']} ABORT · 1 ACCEPT")
-                w3.metric("Ngưỡng an toàn |z|", f"< {p['z_bound']:,}", delta=f"γ₁={p['gamma_1']:,}, β={p['beta']}")
-                w4.metric("Đối chiếu OpenSSL 3.5", "VALID 100%" if wb["openssl_interop_ok"] else "MISMATCH")
+                w1.metric("Ma trận lưới A", f"{p['k']} x {p['l']}")
+                w2.metric("Số vòng lặp kappa", f"{wb['total_attempts']} lượt ({wb['aborts']} ABORT)")
+                w3.metric("Ngưỡng an toàn |z|", f"< {p['z_bound']:,}")
+                w4.metric("Đối chiếu OpenSSL 3.5", "VALID" if wb["openssl_interop_ok"] else "MISMATCH")
 
                 badges = []
                 for row in wb["attempt_logs"]:
@@ -2156,10 +2156,10 @@ with tab2:
                 rse = st.session_state.get("rs_exp_result")
                 if rse:
                     rm1, rm2, rm3, rm4 = st.columns(4)
-                    rm1.metric("Vòng lặp TB (ML-DSA)", f"{rse['avg_attempts']:.2f} lượt", delta="ML-KEM luôn = 1 lượt")
-                    rm2.metric("Tràn biên (BẬT FIPS 204)", f"{rse['safe_overflow_count']}", delta="0.000% (An toàn)")
-                    rm3.metric("Tràn biên (TẮT Rejection)", f"{rse['unsafe_overflow_count']} hệ số", delta=f"{rse['unsafe_overflow_pct']:.3f}% rò biên", delta_color="inverse")
-                    rm4.metric("Trùng dấu s₁ vùng biên", f"{rse['boundary_sign_match_pct']:.1f}%", delta=f"Vùng an toàn ~{rse['interior_sign_match_pct']:.1f}%")
+                    rm1.metric("Vòng lặp TB (ML-DSA)", f"{rse['avg_attempts']:.2f} lượt")
+                    rm2.metric("Tràn biên (BẬT FIPS 204)", f"{rse['safe_overflow_count']}")
+                    rm3.metric("Tràn biên (TẮT Rejection)", f"{rse['unsafe_overflow_count']} hệ số")
+                    rm4.metric("Trùng dấu s₁ vùng biên", f"{rse['boundary_sign_match_pct']:.1f}%")
 
                     col_rsc1, col_rsc2 = st.columns(2)
                     with col_rsc1:
