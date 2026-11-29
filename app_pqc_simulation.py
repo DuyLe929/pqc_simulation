@@ -2066,7 +2066,7 @@ with tab2:
                 with col_wb1:
                     wb_msg = st.text_input(
                         "Thông điệp M cần ký",
-                        value="ip route 0.0.0.0 0.0.0.0 10.0.0.1",
+                        value="Post Quantum Crypto",
                         key="wb_msg_input",
                     )
                 with col_wb2:
