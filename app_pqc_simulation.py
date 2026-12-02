@@ -1888,7 +1888,7 @@ with tab1:
                         "1. Nguyên vẹn (Hợp đồng gốc + Chữ ký gốc + PK Công ty A)",
                         "2. Giả mạo 1: Đổi số tài khoản trong hợp đồng (giữ chữ ký gốc)",
                         "3. Giả mạo 2: Đảo 1 bit trong chữ ký σ (chọn vùng c̃ / z / h)",
-                        "4. Giả mạo 3: Kẻ tấn công TỰ KÝ nội dung giả bằng khóa của hắn",
+                        "4. Giả mạo 3: Kẻ tấn công TỰ KÝ nội dung giả bằng khóa của hacker",
                         "5. Kiểm chứng thêm: Dùng sai Public Key (PK của thực thể khác)",
                     ],
                     key=f"tab1_ver_case_{key_tag}",
@@ -1975,9 +1975,9 @@ with tab1:
                     if sig_state["is_text"]:
                         st.code(sig_state["tampered_text"], language="text")
                     else:
-                        st.caption("Kẻ tấn công sửa 1 bit ở byte cuối tệp tin rồi tự ký lại bằng cặp khóa ML-DSA của hắn.")
+                        st.caption("Kẻ tấn công sửa 1 bit ở byte cuối tệp tin rồi tự ký lại bằng cặp khóa ML-DSA.")
                     tamper_desc = (
-                        "Kẻ tấn công sửa nội dung và TỰ KÝ bằng cặp khóa ML-DSA mới của hắn, "
+                        "Hacker sửa nội dung và TỰ KÝ bằng cặp khóa ML-DSA mới , "
                         "nhưng Công ty B xác minh bằng Public Key của Công ty A → chữ ký không khớp khóa công khai của A."
                     )
                 elif test_case.startswith("5."):
