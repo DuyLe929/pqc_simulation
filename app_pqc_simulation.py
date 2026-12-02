@@ -1591,46 +1591,137 @@ with tab1:
             st.text_area(f"Private Seed ξ ({len(k['priv_raw']):,} B)", value=k["priv_raw"].hex(), height=95, key=f"sk_seed_fb_{key_tag}")
             st.text_area(f"Private Key DER PKCS#8 ({len(k['priv_der']):,} B)", value=k["priv_der"].hex(), height=95, key=f"sk_der_fb_{key_tag}")
 
-    # --- LIVE SIGN & VERIFY PLAYGROUND RIGHT INSIDE TAB 1 ---
+    # --- LIVE SIGN & VERIFY RIGHT INSIDE TAB 1 (REAL CRYPTO — NIST FIPS 204) ---
     st.divider()
-    st.markdown(f"#### Mô phỏng Ký số & Xác thực thực tế với `{mod_info['name']}` (Người gửi ↔ Người nhận)")
+    st.markdown(f"#### Ký số & Xác thực thực tế với `{mod_info['name']}` (Người gửi ↔ Người nhận)")
     st.caption(
-        "Quy trình chuẩn ngoài thực tế: Người gửi ký văn bản hoặc tệp tin thật (PDF/DOCX/TXT/BIN) bằng Private Key, xuất tệp chữ ký (.sig) và Public Key (.pem); "
-        "Người nhận xác minh độc lập chỉ bằng Public Key và kiểm thử các tình huống giả mạo."
+        "Người nhận chỉ cần 3 thứ: tệp, chữ ký, public key. "
+        "Toàn bộ phép ký và xác minh chạy trực tiếp trên OpenSSL 3.5 / cryptography chuẩn NIST FIPS 204."
     )
+
+    CONTRACT_TEMPLATE = (
+        "HOP DONG MUA BAN\n"
+        "Ben A: Cong ty A\n"
+        "Ben B: Cong ty B\n"
+        "Gia tri: 500,000,000 VND\n"
+        "Thanh toan vao TK: 1029384756\n"
+    )
+
+    def _bench_sign_median(priv_obj, data_bytes: bytes, runs: int = 20) -> tuple[bytes, float]:
+        times_ms: list[float] = []
+        sig_out = b""
+        for _ in range(runs):
+            t0 = time.perf_counter()
+            sig_out = priv_obj.sign(data_bytes)
+            times_ms.append((time.perf_counter() - t0) * 1000.0)
+        return sig_out, statistics.median(times_ms)
+
+    def _bench_verify_median(pub_obj, sig_in: bytes, data_bytes: bytes, runs: int = 20) -> tuple[bool, float]:
+        times_ms: list[float] = []
+        ok_out = False
+        for _ in range(runs):
+            t0 = time.perf_counter()
+            try:
+                pub_obj.verify(sig_in, data_bytes)
+                ok_out = True
+            except InvalidSignature:
+                ok_out = False
+            times_ms.append((time.perf_counter() - t0) * 1000.0)
+        return ok_out, statistics.median(times_ms)
+
+    def _build_tampered_bytes(orig_b: bytes, is_txt: bool) -> tuple[bytes, str]:
+        if is_txt:
+            orig_s = orig_b.decode("utf-8", errors="replace")
+            if "1029384756" in orig_s:
+                tamp_s = orig_s.replace("1029384756", "9999888877")
+            else:
+                tamp_s = (orig_s[:-1] + ("X" if orig_s[-1] != "X" else "Y")) if orig_s else "X"
+            return tamp_s.encode("utf-8"), tamp_s
+        mut_b = bytearray(orig_b if orig_b else b"\x00")
+        mut_b[-1] ^= 0x01
+        return bytes(mut_b), ""
+
+    # Luồng 3 bước rõ ràng: Công ty A -> Ký xuất 3 tệp -> Công ty B xác minh độc lập
+    st_c1, st_c2, st_c3 = st.columns(3)
+    for col_step, color_step, title_step, body_step in [
+        (
+            st_c1,
+            C_BLUE,
+            "BƯỚC 1 · Công ty A đã có cặp khóa",
+            f"Mức chuẩn: <b>{mod_info['name']}</b><br>"
+            f"Public Key: <b>{len(k['pub_raw']):,} B</b> · Seed SK: <b>{len(k['priv_raw'])} B</b><br>"
+            f"Thời gian KeyGen: <b>{k['kg_time_ms']:.3f} ms</b>",
+        ),
+        (
+            st_c2,
+            C_CYAN,
+            "BƯỚC 2 · Công ty A ký hợp đồng bằng Private Key",
+            f"Ký trực tiếp bằng SK → xuất <b>3 tệp gửi đi</b>:<br>"
+            f"<code>hopdong.txt</code> (tệp gốc) · <code>.sig</code> ({mod_info['sig_len']:,} B) · <code>public.pem</code>",
+        ),
+        (
+            st_c3,
+            C_GREEN,
+            "BƯỚC 3 · Công ty B xác minh độc lập, chỉ cần PK",
+            "Không cần Private Key của Công ty A.<br>"
+            "<i>Người nhận chỉ cần 3 thứ: tệp, chữ ký, public key.</i>",
+        ),
+    ]:
+        col_step.markdown(
+            f'<div style="background:#0F172A;border:1px solid {color_step};border-top:3px solid {color_step};'
+            f'border-radius:8px;padding:10px 12px;margin:4px 0 12px 0;min-height:92px;">'
+            f'<div style="font-size:12.5px;font-weight:700;color:{color_step};margin-bottom:4px;">{title_step}</div>'
+            f'<div style="font-size:12px;color:#CBD5E1;line-height:1.5;">{body_step}</div></div>',
+            unsafe_allow_html=True,
+        )
 
     col_sv_l, col_sv_r = st.columns([1.15, 1.35])
 
     # --------------------------------------------------------------------------
-    # PHÍA NGƯỜI GỬI (SIGNER — DÙNG PRIVATE KEY SK)
+    # PHÍA NGƯỜI GỬI (CÔNG TY A — DÙNG PRIVATE KEY SK)
     # --------------------------------------------------------------------------
     with col_sv_l:
-        st.markdown("**1. Phía Người gửi (Signer — dùng Private Key SK)**")
-        input_mode = st.radio(
-            "Nguồn dữ liệu cần ký",
-            ["Văn bản (Text)", "Tệp tin thật (PDF, DOCX, TXT, BIN...)"],
-            horizontal=True,
-            key=f"tab1_in_mode_{key_tag}",
+        st.markdown("**Phía Người gửi — Công ty A (dùng Private Key SK)**")
+        scenario_choice = st.selectbox(
+            "Kịch bản",
+            [
+                "Hợp đồng mua bán A→B",
+                "Văn bản tự nhập",
+                "Tệp tin thật (PDF, DOCX, TXT, BIN...)",
+            ],
+            index=0,
+            key=f"tab1_scenario_{key_tag}",
         )
 
         sign_payload: bytes | None = None
         sign_label = ""
-        is_text_mode = input_mode.startswith("Văn bản")
+        is_text_mode = scenario_choice != "Tệp tin thật (PDF, DOCX, TXT, BIN...)"
 
-        if is_text_mode:
-            src_key = f"tab1_msg_src_{key_tag}"
-            if src_key not in st.session_state:
-                st.session_state[src_key] = "Post Quantum Crypto"
+        if scenario_choice == "Hợp đồng mua bán A→B":
+            contract_key = f"tab1_contract_src_{key_tag}"
+            if contract_key not in st.session_state:
+                st.session_state[contract_key] = CONTRACT_TEMPLATE
             msg_input = st.text_area(
-                "Nội dung văn bản cần ký (Message M)",
-                height=105,
-                key=src_key,
+                "Nội dung hợp đồng (hopdong.txt)",
+                height=130,
+                key=contract_key,
+            )
+            sign_payload = msg_input.encode("utf-8")
+            sign_label = "hopdong.txt"
+        elif scenario_choice == "Văn bản tự nhập":
+            custom_key = f"tab1_custom_src_{key_tag}"
+            if custom_key not in st.session_state:
+                st.session_state[custom_key] = "Post Quantum Crypto"
+            msg_input = st.text_area(
+                "Nội dung văn bản cần ký (message.txt)",
+                height=130,
+                key=custom_key,
             )
             sign_payload = msg_input.encode("utf-8")
             sign_label = "message.txt"
         else:
             up_file = st.file_uploader(
-                "Tải lên tệp tin cần ký số",
+                "Tải lên tệp tin thật cần ký số",
                 key=f"tab1_file_up_{key_tag}",
             )
             if up_file is not None:
@@ -1641,23 +1732,42 @@ with tab1:
                     f"SHA-256: `{hashlib.sha256(sign_payload).hexdigest()[:20]}...`"
                 )
 
-        if st.button(
-            "Ký số bằng Private Key (Sign)",
-            type="primary",
-            width="stretch",
-            disabled=(sign_payload is None),
-            key=f"tab1_sign_btn_{key_tag}",
-        ):
-            assert sign_payload is not None
-            t_s = time.perf_counter()
-            sig_bytes = k["priv"].sign(sign_payload)
-            sign_ms = (time.perf_counter() - t_s) * 1000.0
+        sig_state = st.session_state.get("tab1_sig")
+        has_active_sig = bool(sig_state and sig_state.get("key_tag") == key_tag)
+
+        b_sign, b_resign = st.columns([1.35, 1.0])
+        with b_sign:
+            do_sign = st.button(
+                "Ký số bằng Private Key (Sign)",
+                type="primary",
+                width="stretch",
+                disabled=(sign_payload is None),
+                key=f"tab1_sign_btn_{key_tag}",
+            )
+        with b_resign:
+            do_resign = st.button(
+                "Ký lại lần nữa",
+                width="stretch",
+                disabled=(not has_active_sig),
+                key=f"tab1_resign_btn_{key_tag}",
+            )
+
+        if do_sign and sign_payload is not None:
+            sig_bytes, sign_med_ms = _bench_sign_median(k["priv"], sign_payload, runs=20)
             pub_pem = k["pub"].public_bytes(
                 serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
             ).decode("ascii")
             priv_pem = k["priv"].private_bytes(
                 serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
             ).decode("ascii")
+
+            # Tạo khóa kẻ tấn công (tình huống 4) & khóa thực thể khác (tình huống 5)
+            attacker_sk = mod_info["cls"].generate()
+            attacker_pub = attacker_sk.public_key()
+            attacker_pub_fp = hashlib.sha256(attacker_pub.public_bytes_raw()).hexdigest()[:16]
+            tampered_b, tampered_s = _build_tampered_bytes(sign_payload, is_text_mode)
+            attacker_sig = attacker_sk.sign(tampered_b)
+
             wrong_pub = mod_info["cls"].generate().public_key()
             signed_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             sha256_orig = hashlib.sha256(sign_payload).hexdigest()
@@ -1668,30 +1778,51 @@ with tab1:
                 "source_name": sign_label,
                 "orig_bytes": sign_payload,
                 "orig_text": sign_payload.decode("utf-8", errors="replace") if is_text_mode else "",
+                "tampered_bytes": tampered_b,
+                "tampered_text": tampered_s,
                 "sha256": sha256_orig,
                 "signed_at": signed_at,
                 "sig": sig_bytes,
-                "sign_ms": sign_ms,
+                "sign_ms": sign_med_ms,
                 "pub_raw": k["pub_raw"],
                 "priv_raw": k["priv_raw"],
                 "sk_expanded_bytes": bytes.fromhex(tr["sk_expanded_hex"]) if tr else k["priv_raw"],
                 "pub_pem": pub_pem,
                 "priv_pem": priv_pem,
+                "pub_fp": hashlib.sha256(k["pub_raw"]).hexdigest()[:16],
+                "attacker_sk": attacker_sk,
+                "attacker_pub_fp": attacker_pub_fp,
+                "attacker_sig": attacker_sig,
                 "wrong_pub": wrong_pub,
                 "wrong_pub_fp": hashlib.sha256(wrong_pub.public_bytes_raw()).hexdigest()[:16],
-                "pub_fp": hashlib.sha256(k["pub_raw"]).hexdigest()[:16],
+                "hedged_demo": None,
             }
             if is_text_mode:
-                orig_t = sign_payload.decode("utf-8", errors="replace")
-                st.session_state[f"tab1_recv_msg_{key_tag}"] = (
-                    orig_t[:-1] + ("X" if orig_t[-1] != "X" else "Y")
-                ) if orig_t else "X"
+                st.session_state[f"tab1_recv_msg_{key_tag}"] = tampered_s
+            st.rerun()
 
-        sig_state = st.session_state.get("tab1_sig")
-        if sig_state and sig_state.get("key_tag") == key_tag:
+        if do_resign and has_active_sig:
+            assert sig_state is not None
+            sig_first = sig_state["sig"]
+            sig_second, sign2_med_ms = _bench_sign_median(k["priv"], sig_state["orig_bytes"], runs=20)
+            v1_ok, v1_ms = _bench_verify_median(k["pub"], sig_first, sig_state["orig_bytes"], runs=20)
+            v2_ok, v2_ms = _bench_verify_median(k["pub"], sig_second, sig_state["orig_bytes"], runs=20)
+            sig_state["hedged_demo"] = {
+                "sig1_hex32": sig_first[:16].hex(),
+                "sig2_hex32": sig_second[:16].hex(),
+                "different": sig_first != sig_second,
+                "v1_ok": v1_ok,
+                "v2_ok": v2_ok,
+                "v1_ms": v1_ms,
+                "v2_ms": v2_ms,
+                "sign2_ms": sign2_med_ms,
+            }
+
+        if has_active_sig and sig_state is not None:
             st.caption(
                 f"Đã ký `{sig_state['source_name']}` lúc `{sig_state['signed_at']}` · "
-                f"SHA-256: `{sig_state['sha256'][:20]}...`"
+                f"Sign: `{sig_state['sign_ms']:.3f} ms` (trung vị 20 lần) · "
+                f"SHA-256: `{sig_state['sha256'][:16]}...`"
             )
             dl1, dl2, dl3 = st.columns(3)
             with dl1:
@@ -1722,28 +1853,43 @@ with tab1:
                     key=f"dl_pem_{key_tag}",
                 )
 
+            hd = sig_state.get("hedged_demo")
+            if hd is not None:
+                if hd["different"] and hd["v1_ok"] and hd["v2_ok"]:
+                    st.success(
+                        "**Chứng minh ký Hedged (FIPS 204):** Cùng nội dung & cùng Private Key nhưng sinh ra "
+                        "**2 chữ ký khác nhau hoàn toàn**, và **CẢ HAI đều Verify hợp lệ (VALID)**."
+                    )
+                st.code(
+                    f"Chữ ký lần 1 (32 hex đầu): {hd['sig1_hex32']}  -> Verify: {'VALID' if hd['v1_ok'] else 'INVALID'} ({hd['v1_ms']:.3f} ms, trung vị 20 lần)\n"
+                    f"Chữ ký lần 2 (32 hex đầu): {hd['sig2_hex32']}  -> Verify: {'VALID' if hd['v2_ok'] else 'INVALID'} ({hd['v2_ms']:.3f} ms, trung vị 20 lần)\n"
+                    f"So sánh 2 chữ ký         : {'KHÁC NHAU (Hedged randomness 32 B)' if hd['different'] else 'TRÙNG NHAU'}",
+                    language="text",
+                )
+
     # --------------------------------------------------------------------------
-    # PHÍA NGƯỜI NHẬN (VERIFIER — CHỈ DÙNG PUBLIC KEY PK)
+    # PHÍA NGƯỜI NHẬN (CÔNG TY B — CHỈ DÙNG PUBLIC KEY PK)
     # --------------------------------------------------------------------------
     ver_ms_display: float | None = None
     with col_sv_r:
-        st.markdown("**2. Phía Người nhận (Verifier — chỉ dùng Public Key PK)**")
+        st.markdown("**Phía Người nhận — Công ty B (chỉ dùng Public Key PK)**")
         verify_mode = st.radio(
             "Cách thức xác minh",
-            ["Kiểm thử nhanh gói vừa ký", "Xác minh độc lập từ tệp tải lên (.sig + .pem)"],
+            ["Kiểm thử nhanh các tình huống", "Xác minh độc lập từ tệp tải lên (.sig + .pem)"],
             horizontal=True,
             key=f"tab1_ver_mode_{key_tag}",
         )
 
         if verify_mode.startswith("Kiểm thử nhanh"):
-            if sig_state and sig_state.get("key_tag") == key_tag:
+            if has_active_sig and sig_state is not None:
                 test_case = st.selectbox(
                     "Tình huống kiểm chứng phía Người nhận",
                     [
-                        "1. Nguyên vẹn (Dữ liệu gốc + Chữ ký gốc + Đúng Public Key)",
-                        "2. Dữ liệu bị chỉnh sửa trên đường truyền",
-                        "3. Chữ ký σ bị hỏng (đảo 1 bit: σ[0] XOR 0x01)",
-                        "4. Dùng sai Public Key (PK của thực thể khác)",
+                        "1. Nguyên vẹn (Hợp đồng gốc + Chữ ký gốc + PK Công ty A)",
+                        "2. Giả mạo 1: Đổi số tài khoản trong hợp đồng (giữ chữ ký gốc)",
+                        "3. Giả mạo 2: Đảo 1 bit trong chữ ký σ (chọn vùng c̃ / z / h)",
+                        "4. Giả mạo 3: Kẻ tấn công TỰ KÝ nội dung giả bằng khóa của hắn",
+                        "5. Kiểm chứng thêm: Dùng sai Public Key (PK của thực thể khác)",
                     ],
                     key=f"tab1_ver_case_{key_tag}",
                 )
@@ -1752,35 +1898,53 @@ with tab1:
                 used_sig = sig_state["sig"]
                 used_pub = k["pub"]
                 used_pk_fp = sig_state["pub_fp"]
-                tamper_desc = "Dữ liệu, chữ ký và Public Key đều khớp với bản đã ký."
+                signer_pk_fp_display = sig_state["pub_fp"]
+                tamper_desc = "Dữ liệu, chữ ký và Public Key Công ty A đều khớp hoàn toàn với bản đã ký."
+                sig_flip_info: dict[str, Any] | None = None
 
                 if test_case.startswith("2."):
                     if sig_state["is_text"]:
                         recv_key = f"tab1_recv_msg_{key_tag}"
                         if recv_key not in st.session_state:
-                            orig_t = sig_state["orig_text"]
-                            st.session_state[recv_key] = (orig_t[:-1] + ("X" if orig_t[-1] != "X" else "Y")) if orig_t else "X"
+                            st.session_state[recv_key] = sig_state["tampered_text"]
                         recv_txt = st.text_area(
-                            "Chỉnh sửa trực tiếp nội dung người nhận nhận được (gõ lại bản gốc để kiểm chứng VALID)",
-                            height=80,
+                            "Nội dung Công ty B nhận được (mặc định đã đổi TK 1029384756 → 9999888877; có thể sửa trực tiếp)",
+                            height=115,
                             key=recv_key,
                         )
                         recv_bytes = recv_txt.encode("utf-8")
                     else:
-                        mut = bytearray(sig_state["orig_bytes"] if sig_state["orig_bytes"] else b"\x00")
-                        mut[-1] ^= 0x01
-                        recv_bytes = bytes(mut)
+                        recv_bytes = sig_state["tampered_bytes"]
                         st.caption("Đã tự động đảo 1 bit ở byte cuối cùng của tệp tin nhận được (`b[-1] XOR 0x01`).")
                     tamper_desc = (
                         "Nội dung đã khôi phục khớp hoàn toàn với bản gốc đã ký."
                         if recv_bytes == sig_state["orig_bytes"]
-                        else "Nội dung dữ liệu đã thay đổi so với bản gốc đã ký."
+                        else "Kẻ tấn công đã thay đổi nội dung (đổi số tài khoản / 1 bit dữ liệu) nhưng không có Private Key của Công ty A nên giữ chữ ký cũ → hàm băm thử thách c̃ không còn khớp."
                     )
-                sig_flip_info: dict[str, Any] | None = None
-                if test_case.startswith("3."):
+                elif test_case.startswith("3."):
                     sig_len_cur = len(sig_state["sig"])
                     layout_cur = ML_DSA_SIG_LAYOUT[mod_info["name"]]
-                    flip_byte_idx = 0
+                    region_options = {
+                        f"Vùng c̃ — Challenge (Byte 0 / phạm vi 0–{layout_cur['c_tilde'] - 1})": (
+                            0,
+                            f"c̃ (Challenge · Byte 0–{layout_cur['c_tilde'] - 1})",
+                        ),
+                        f"Vùng z — Vector phản hồi (Byte {layout_cur['c_tilde'] + 2} / phạm vi {layout_cur['c_tilde']}–{sig_len_cur - layout_cur['h_tail'] - 1})": (
+                            layout_cur["c_tilde"] + 2,
+                            f"z (Vector phản hồi · Byte {layout_cur['c_tilde']}–{sig_len_cur - layout_cur['h_tail'] - 1})",
+                        ),
+                        f"Vùng h — Hint (Byte cuối {sig_len_cur - 1} / phạm vi {sig_len_cur - layout_cur['h_tail']}–{sig_len_cur - 1})": (
+                            sig_len_cur - 1,
+                            f"h (Hint · Byte {sig_len_cur - layout_cur['h_tail']}–{sig_len_cur - 1})",
+                        ),
+                    }
+                    region_choice = st.selectbox(
+                        "Chọn vùng chữ ký σ bị đảo 1 bit",
+                        list(region_options.keys()),
+                        index=0,
+                        key=f"tab1_flip_region_{key_tag}",
+                    )
+                    flip_byte_idx, region_name = region_options[region_choice]
                     flip_bit_idx = 0
                     mut_sig = bytearray(sig_state["sig"])
                     orig_byte = mut_sig[flip_byte_idx]
@@ -1788,7 +1952,6 @@ with tab1:
                     mut_sig[flip_byte_idx] = orig_byte ^ bit_mask
                     corrupt_byte = mut_sig[flip_byte_idx]
                     used_sig = bytes(mut_sig)
-                    region_name = f"c̃ (Challenge · Byte 0–{layout_cur['c_tilde'] - 1})"
 
                     sig_flip_info = {
                         "byte_idx": flip_byte_idx,
@@ -1799,29 +1962,39 @@ with tab1:
                         "region_name": region_name,
                         "sig_len": sig_len_cur,
                     }
-                    tamper_desc = "Dữ liệu gốc không đổi nhưng 1 bit tại σ[0] (Bit #0, vùng c̃) đã bị sai lệch."
+                    tamper_desc = (
+                        f"Dữ liệu gốc không đổi nhưng 1 bit tại Byte #{flip_byte_idx} (Bit #0, vùng {region_name.split(' ')[0]}) "
+                        "của chữ ký σ bị sai lệch → phép kiểm tra lưới Module-Lattice (c̃ / z / Hint) thất bại ngay lập tức."
+                    )
                 elif test_case.startswith("4."):
+                    recv_bytes = sig_state["tampered_bytes"]
+                    used_sig = sig_state["attacker_sig"]
+                    used_pub = k["pub"]  # Công ty B luôn verify bằng PK Công ty A
+                    used_pk_fp = sig_state["pub_fp"]
+                    signer_pk_fp_display = sig_state["attacker_pub_fp"]
+                    if sig_state["is_text"]:
+                        st.code(sig_state["tampered_text"], language="text")
+                    else:
+                        st.caption("Kẻ tấn công sửa 1 bit ở byte cuối tệp tin rồi tự ký lại bằng cặp khóa ML-DSA của hắn.")
+                    tamper_desc = (
+                        "Kẻ tấn công sửa nội dung và TỰ KÝ bằng cặp khóa ML-DSA mới của hắn, "
+                        "nhưng Công ty B xác minh bằng Public Key của Công ty A → chữ ký không khớp khóa công khai của A."
+                    )
+                elif test_case.startswith("5."):
                     used_pub = sig_state["wrong_pub"]
                     used_pk_fp = sig_state["wrong_pub_fp"]
-                    tamper_desc = "Dữ liệu và chữ ký không đổi nhưng xác minh bằng Public Key của chủ thể khác."
+                    tamper_desc = "Dữ liệu và chữ ký gốc không đổi nhưng xác minh bằng Public Key của một chủ thể khác."
 
                 recv_sha256 = hashlib.sha256(recv_bytes).hexdigest()
-                t_v = time.perf_counter()
-                try:
-                    used_pub.verify(used_sig, recv_bytes)
-                    ver_ms_display = (time.perf_counter() - t_v) * 1000.0
-                    is_valid = True
-                except InvalidSignature:
-                    ver_ms_display = (time.perf_counter() - t_v) * 1000.0
-                    is_valid = False
+                is_valid, ver_ms_display = _bench_verify_median(used_pub, used_sig, recv_bytes, runs=20)
 
                 if is_valid:
                     st.success(
-                        f"**XÁC THỰC HỢP LỆ (VALID)** · Verify: `{ver_ms_display:.3f} ms` · {tamper_desc}"
+                        f"**XÁC THỰC HỢP LỆ (VALID)** · Verify: `{ver_ms_display:.3f} ms` (trung vị 20 lần) · {tamper_desc}"
                     )
                 else:
                     st.error(
-                        f"**TỪ CHỐI CHỮ KÝ (`InvalidSignature`)** · Verify: `{ver_ms_display:.3f} ms` · {tamper_desc}"
+                        f"**TỪ CHỐI CHỮ KÝ (`InvalidSignature`)** · Verify: `{ver_ms_display:.3f} ms` (trung vị 20 lần) · {tamper_desc}"
                     )
 
                 if sig_flip_info is not None:
@@ -1831,7 +2004,7 @@ with tab1:
                     c_b = sig_flip_info["corrupt_byte"]
                     o_bin = f"{o_b:08b}"
                     c_bin = f"{c_b:08b}"
-                    pos_in_str = 7 - bit_i  # index 0 = MSB (bit 7), index 7 = LSB (bit 0)
+                    pos_in_str = 7 - bit_i
 
                     def _hl_bin(bits_str: str, color: str) -> str:
                         return (
@@ -1868,7 +2041,7 @@ with tab1:
                         f'border-radius:8px;padding:10px 14px;margin:6px 0 10px 0;'
                         f'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;line-height:1.65;color:#E2E8F0;">'
                         f'<div style="font-weight:700;color:#FCA5A5;margin-bottom:4px;">'
-                        f'SOI VỊ TRÍ 1 BIT BỊ HỎNG TRONG CHỮ KÝ σ ({sig_flip_info["sig_len"]:,} B = {sig_flip_info["sig_len"] * 8:,} bits)</div>'
+                        f'SOI VỊ TRÍ 1 BIT BỊ ĐẢO TRONG CHỮ KÝ σ ({sig_flip_info["sig_len"]:,} B = {sig_flip_info["sig_len"] * 8:,} bits)</div>'
                         f'<div>Vị trí hỏng  : <b>Byte #{b_idx}</b> · <b>Bit #{bit_i}</b> (XOR <code>0x{sig_flip_info["bit_mask"]:02x}</code>) · Vùng <b>{sig_flip_info["region_name"]}</b></div>'
                         f'<div>Byte gốc     : <code>0x{o_b:02x}</code> &nbsp;=&nbsp; {_hl_bin(o_bin, C_GREEN)}</div>'
                         f'<div>Byte bị hỏng : <code>0x{c_b:02x}</code> &nbsp;=&nbsp; {_hl_bin(c_bin, C_RED)} &nbsp;<span style="color:#FCA5A5;">(lệch đúng 1 bit)</span></div>'
@@ -1880,18 +2053,24 @@ with tab1:
                     )
 
                 hash_match = recv_sha256 == sig_state["sha256"]
-                pk_match = used_pk_fp == sig_state["pub_fp"]
-                st.code(
-                    f"SHA-256 gốc      : {sig_state['sha256'][:32]}...\n"
-                    f"SHA-256 nhận được: {recv_sha256[:32]}...  ({'KHỚP' if hash_match else 'SAI LỆCH'})\n"
-                    f"Public Key FP    : {used_pk_fp}  ({'Đúng PK người ký' if pk_match else 'Sai PK — khác chủ thể'})",
-                    language="text",
-                )
+                pk_lines = [
+                    f"SHA-256 gốc           : {sig_state['sha256'][:32]}...",
+                    f"SHA-256 nhận được     : {recv_sha256[:32]}...  ({'KHỚP' if hash_match else 'SAI LỆCH'})",
+                ]
+                if test_case.startswith("4."):
+                    pk_lines.append(f"Fingerprint PK Công ty A : {sig_state['pub_fp']}  (PK dùng để Verify)")
+                    pk_lines.append(f"Fingerprint PK Kẻ tấn công: {signer_pk_fp_display}  (KHÁC NHAU — khóa ký giả)")
+                else:
+                    pk_match = used_pk_fp == sig_state["pub_fp"]
+                    pk_lines.append(
+                        f"Fingerprint PK Verify : {used_pk_fp}  ({'Đúng PK Công ty A' if pk_match else 'Sai PK — khác chủ thể'})"
+                    )
+                st.code("\n".join(pk_lines), language="text")
             else:
-                st.info("Bấm **Ký số bằng Private Key (Sign)** ở cột trái để tạo chữ ký và kiểm chứng ở phía Người nhận.")
+                st.info("Bấm **Ký số bằng Private Key (Sign)** ở cột trái để Công ty A ký hợp đồng, sau đó kiểm chứng ở phía Công ty B.")
         else:
-            st.caption("Tải về đúng 3 tệp (1. Tệp gốc, 2. Chữ ký `.sig`, 3. Public Key `.pem`) ở bên trái rồi tải lên tương ứng bên dưới. Bạn có thể mở tệp gốc sửa 1 ký tự rồi tải lại để kiểm chứng từ chối chữ ký.")
-            u_data = st.file_uploader("1. Tệp dữ liệu gốc cần xác minh (vd: message.txt, PDF, DOCX...)", key=f"ind_data_{key_tag}")
+            st.caption("Người nhận chỉ cần 3 thứ: 1. Tệp gốc, 2. Chữ ký `.sig`, 3. Public Key `.pem` tải từ bên trái. Thử sửa 1 ký tự trong tệp gốc rồi tải lên lại để kiểm chứng từ chối chữ ký.")
+            u_data = st.file_uploader("1. Tệp dữ liệu gốc cần xác minh (vd: hopdong.txt, PDF, DOCX...)", key=f"ind_data_{key_tag}")
             u_sig = st.file_uploader("2. Tệp chữ ký rời (.sig)", key=f"ind_sig_{key_tag}")
             u_pem = st.file_uploader("3. Tệp Public Key (.pem)", key=f"ind_pem_{key_tag}")
             if st.button(
@@ -1907,36 +2086,40 @@ with tab1:
                 data_sha = hashlib.sha256(data_bytes).hexdigest()
                 try:
                     loaded_pk = serialization.load_pem_public_key(pem_upload_bytes)
-                    t_v = time.perf_counter()
-                    loaded_pk.verify(sig_upload_bytes, data_bytes)
-                    v_ms = (time.perf_counter() - t_v) * 1000.0
-                    st.success(
-                        f"**XÁC THỰC ĐỘC LẬP HỢP LỆ (VALID)** · Verify: `{v_ms:.3f} ms` · "
-                        f"Tệp `{u_data.name}` ({len(data_bytes):,} B · SHA-256: `{data_sha[:16]}...`) "
-                        f"khớp chữ ký `{u_sig.name}` và Public Key `{u_pem.name}`."
-                    )
-                except InvalidSignature:
-                    extra_hint = ""
-                    if u_data.name.endswith(".signed.json"):
-                        extra_hint = " (Lưu ý: bạn đang tải lên tệp `.signed.json`, không phải tệp dữ liệu gốc `message.txt` đã ký!)"
-                    st.error(
-                        f"**TỪ CHỐI CHỮ KÝ (`InvalidSignature`)** · Tệp `{u_data.name}` ({len(data_bytes):,} B · "
-                        f"SHA-256: `{data_sha[:16]}...`) đã bị thay đổi, chữ ký hỏng hoặc không khớp Public Key `{u_pem.name}`.{extra_hint}"
-                    )
+                    ind_ok, ind_med_ms = _bench_verify_median(loaded_pk, sig_upload_bytes, data_bytes, runs=20)
+                    ver_ms_display = ind_med_ms
+                    if ind_ok:
+                        st.success(
+                            f"**XÁC THỰC ĐỘC LẬP HỢP LỆ (VALID)** · Verify: `{ind_med_ms:.3f} ms` (trung vị 20 lần) · "
+                            f"Tệp `{u_data.name}` ({len(data_bytes):,} B · SHA-256: `{data_sha[:16]}...`) "
+                            f"khớp chữ ký `{u_sig.name}` và Public Key `{u_pem.name}`."
+                        )
+                    else:
+                        extra_hint = ""
+                        if u_data.name.endswith(".signed.json"):
+                            extra_hint = " (Lưu ý: bạn đang tải lên tệp `.signed.json`, không phải tệp dữ liệu gốc đã ký!)"
+                        st.error(
+                            f"**TỪ CHỐI CHỮ KÝ (`InvalidSignature`)** · Verify: `{ind_med_ms:.3f} ms` (trung vị 20 lần) · "
+                            f"Tệp `{u_data.name}` ({len(data_bytes):,} B · SHA-256: `{data_sha[:16]}...`) "
+                            f"đã bị thay đổi, chữ ký hỏng hoặc không khớp Public Key `{u_pem.name}`.{extra_hint}"
+                        )
                 except Exception as exc:
                     st.error(f"Không thể đọc tệp khóa/chữ ký hợp lệ: `{exc}`")
 
     # --------------------------------------------------------------------------
     # THÔNG SỐ & BÓC TÁCH CẤU TRÚC CHỮ KÝ σ
     # --------------------------------------------------------------------------
-    if sig_state and sig_state.get("key_tag") == key_tag:
+    if has_active_sig and sig_state is not None:
         sig_bytes = sig_state["sig"]
         layout_s = ML_DSA_SIG_LAYOUT[mod_info["name"]]
         z_len = len(sig_bytes) - layout_s["c_tilde"] - layout_s["h_tail"]
 
         sm1, sm2, sm3, sm4 = st.columns(4)
-        sm1.metric("Thời gian Ký (Sign)", f"{sig_state['sign_ms']:.3f} ms")
-        sm2.metric("Thời gian Verify", f"{ver_ms_display:.3f} ms" if ver_ms_display is not None else "—")
+        sm1.metric("Thời gian Ký (trung vị 20 lần)", f"{sig_state['sign_ms']:.3f} ms")
+        sm2.metric(
+            "Thời gian Verify (trung vị 20 lần)",
+            f"{ver_ms_display:.3f} ms" if ver_ms_display is not None else "—",
+        )
         sm3.metric("Chữ ký σ", f"{len(sig_bytes):,} B")
         sm4.metric("Kích thước dữ liệu", f"{len(sig_state['orig_bytes']):,} B")
 
@@ -1993,6 +2176,11 @@ with tab1:
                     sk_val = sig_state["priv_pem"]
                     sk_lbl = f"Private Key (SK) — PEM PKCS#8 ({len(k['priv_der'])} B DER)"
                 st.text_area(sk_lbl, value=sk_val, height=130, key=f"tab1_msg_sk_{key_tag}_{fmt}")
+
+    st.info(
+        "ML-DSA chỉ chứng minh chữ ký do chủ khóa này tạo ra, không chứng minh khóa đó thuộc về Công ty A. "
+        "Việc gắn khóa với danh tính cần chứng chỉ X.509 (xem Tab 4)."
+    )
 
     with st.expander("Bảng đối chiếu kích thước khóa & payload: Cổ điển vs ML-KEM (FIPS 203) vs ML-DSA (FIPS 204)", expanded=True):
         key_comp_data = [
