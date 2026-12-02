@@ -1,6 +1,7 @@
 import base64
 import datetime
 import io
+import json
 import os
 import statistics
 import sys
@@ -153,35 +154,46 @@ def run_hybrid_mitm_simulation(
         client_dsa_sk = dsa_cls.generate()
         client_dsa_pk = client_dsa_sk.public_key()
         client_dsa_pk_raw = client_dsa_pk.public_bytes_raw()
+        client_dsa_pk_fp = hashlib.sha256(client_dsa_pk_raw).hexdigest()[:16]
         timings["dsa_keygen_ms"] = (time.perf_counter() - t0) * 1000.0
 
         t0 = time.perf_counter()
         payload_sig = client_dsa_sk.sign(payload_bytes)
         timings["dsa_sign_ms"] = (time.perf_counter() - t0) * 1000.0
         timeline.append(
-            f"[CLIENT] Ký trực tiếp gói tin bằng {dsa_name} (Sig={len(payload_sig):,} B, "
-            f"{timings['dsa_sign_ms']:.3f} ms) ở dạng bản rõ (chưa mã hóa ML-KEM/AES)."
+            f"[CLIENT] Ký trực tiếp gói tin bằng {dsa_name} (PK FP={client_dsa_pk_fp}, "
+            f"Sig={len(payload_sig):,} B, {timings['dsa_sign_ms']:.3f} ms) và gửi ở dạng bản rõ (không mã hóa)."
         )
 
-        # Adversary observes plaintext on the wire
+        # Adversary passively observes plaintext on the wire
         hacker_sniffed = payload_bytes
         timeline.append(
-            f"[MITM] Nghe lén đường truyền -> đọc được toàn bộ bản rõ ({len(hacker_sniffed)} B) "
-            "do chưa mã hóa bằng ML-KEM + AES."
+            f"[WIRE/MITM] Nghe lén kênh truyền -> đọc trực tiếp {len(hacker_sniffed)} B bản rõ "
+            "vì không có tầng mã hóa ML-KEM + AES-256-GCM."
         )
 
         wire_payload = payload_bytes
         wire_sig = payload_sig
+        wire_dsa_pk_fp = client_dsa_pk_fp
         flipped_info = None
         if attack_mode in ("mitm_kem_swap", "mitm_payload"):
             wire_payload = tampered_payload_bytes
             timeline.append(
-                "[MITM] Thay đổi nội dung gói tin trên đường truyền (không có Private Key ML-DSA)."
+                "[WIRE/MITM] Sửa trực tiếp nội dung bản rõ trên đường truyền (không có Private Key ML-DSA)."
+            )
+        elif attack_mode == "forged_dsa_key":
+            rogue_dsa_sk = dsa_cls.generate()
+            rogue_dsa_pk_raw = rogue_dsa_sk.public_key().public_bytes_raw()
+            wire_dsa_pk_fp = hashlib.sha256(rogue_dsa_pk_raw).hexdigest()[:16]
+            wire_payload = tampered_payload_bytes
+            wire_sig = rogue_dsa_sk.sign(wire_payload)
+            timeline.append(
+                f"[WIRE/MITM] Sửa nội dung gói tin và tự ký lại bằng cặp khóa {dsa_name} giả (FP={wire_dsa_pk_fp})."
             )
         elif attack_mode == "sig_bitflip":
             wire_sig, flip_idx, flip_label = flip_signature_region(payload_sig, dsa_name, sig_tamper_region)
             flipped_info = {"byte_index": flip_idx, "region": sig_tamper_region, "label": flip_label}
-            timeline.append(f"[MITM] Đảo 1 bit trong chữ ký {dsa_name} tại {flip_label}.")
+            timeline.append(f"[WIRE/MITM] Đảo 1 bit trong chữ ký {dsa_name} tại {flip_label}.")
 
         t0 = time.perf_counter()
         try:
@@ -194,12 +206,12 @@ def run_hybrid_mitm_simulation(
         if mldsa_ok:
             timeline.append(
                 f"[SERVER] Xác minh {dsa_name} hợp lệ ({timings['dsa_verify_ms']:.3f} ms) -> "
-                "Dữ liệu giữ nguyên vẹn, nhưng tính bí mật chưa được bảo vệ trên kênh truyền."
+                "Dữ liệu nguyên vẹn, nhưng bản rõ đã bị lộ trên đường truyền."
             )
         else:
             timeline.append(
                 f"[SERVER] Xác minh {dsa_name} thất bại (InvalidSignature, {timings['dsa_verify_ms']:.3f} ms) -> "
-                "Từ chối gói tin đã bị chỉnh sửa (tuy nhiên bản rõ ban đầu vẫn bị lộ khi truyền)."
+                "Từ chối gói tin bị chỉnh sửa (tuy nhiên bản rõ ban đầu vẫn bị lộ khi truyền)."
             )
 
         total_hs = len(client_dsa_pk_raw) + len(payload_sig)
@@ -218,10 +230,23 @@ def run_hybrid_mitm_simulation(
             "confidentiality_leaked": True,
             "client_ss_hex": None,
             "mallory_ss_hex": None,
+            "mallory_to_server_ss_hex": None,
             "server_ss_hex": None,
             "mallory_decrypted": hacker_sniffed,
+            "mitm_forged_payload": tampered_payload_bytes,
             "server_received": wire_payload if mldsa_ok else None,
             "aes_tag_valid": None,
+            "server_kem_pk_fp": None,
+            "wire_kem_pk_fp": None,
+            "server_dsa_pk_fp": client_dsa_pk_fp,
+            "wire_dsa_pk_fp": wire_dsa_pk_fp,
+            "wire_sig_hex": wire_sig[:32].hex(),
+            "wire_sig_len": len(wire_sig),
+            "wire_kem_ct_hex": None,
+            "wire_aes_nonce_hex": None,
+            "wire_aes_ct_hex": None,
+            "wire_aes_tag_hex": None,
+            "tampered_byte_info": None,
             "timings": {**timings, "kem_keygen_ms": 0.0, "kem_encap_ms": 0.0, "kem_decap_ms": 0.0},
             "wire_metrics": {
                 "pk_kem_bytes": 0,
@@ -242,12 +267,14 @@ def run_hybrid_mitm_simulation(
     server_kem_sk = kem_cls.generate()
     server_kem_pk = server_kem_sk.public_key()
     server_kem_pk_raw = server_kem_pk.public_bytes_raw()
+    server_kem_pk_fp = hashlib.sha256(server_kem_pk_raw).hexdigest()[:16]
     timings["kem_keygen_ms"] = (time.perf_counter() - t0) * 1000.0
 
     t0 = time.perf_counter()
     server_dsa_sk = dsa_cls.generate()
     server_dsa_pk = server_dsa_sk.public_key()
     server_dsa_pk_raw = server_dsa_pk.public_bytes_raw()
+    server_dsa_pk_fp = hashlib.sha256(server_dsa_pk_raw).hexdigest()[:16]
     timings["dsa_keygen_ms"] = (time.perf_counter() - t0) * 1000.0
 
     session_nonce = os.urandom(16)
@@ -258,8 +285,8 @@ def run_hybrid_mitm_simulation(
         + server_kem_pk_raw
     )
     timeline.append(
-        f"[SERVER] Sinh khóa phiên {kem_name} (PK={len(server_kem_pk_raw):,} B) "
-        f"trong {timings['kem_keygen_ms']:.3f} ms."
+        f"[SERVER] ServerHello: sinh khóa phiên {kem_name} (PK={len(server_kem_pk_raw):,} B, "
+        f"FP={server_kem_pk_fp}, {timings['kem_keygen_ms']:.3f} ms)."
     )
 
     server_sig: bytes | None = None
@@ -268,17 +295,19 @@ def run_hybrid_mitm_simulation(
         server_sig = server_dsa_sk.sign(server_transcript)
         timings["dsa_sign_ms"] = (time.perf_counter() - t0) * 1000.0
         timeline.append(
-            f"[SERVER] Ký biên bản bắt tay + pk_KEM bằng {dsa_name} "
-            f"(Sig={len(server_sig):,} B) trong {timings['dsa_sign_ms']:.3f} ms."
+            f"[SERVER] CertificateVerify: ký biên bản bắt tay + pk_KEM bằng {dsa_name} "
+            f"(Identity FP={server_dsa_pk_fp}, Sig={len(server_sig):,} B, {timings['dsa_sign_ms']:.3f} ms)."
         )
     else:
         timings["dsa_sign_ms"] = 0.0
         timeline.append(
-            "[SERVER] Lưu ý: Đang tắt xác thực ML-DSA — khóa pk_KEM được gửi đi không kèm chữ ký."
+            "[SERVER] Lưu ý: Tắt ML-DSA — khóa pk_KEM được gửi đi không kèm chữ ký xác thực danh tính."
         )
 
     # 2. Transit Server -> Client (MITM interception)
     wire_kem_pk_raw = server_kem_pk_raw
+    wire_kem_pk_fp = server_kem_pk_fp
+    wire_dsa_pk_fp = server_dsa_pk_fp if enable_mldsa else None
     wire_sig = server_sig
     hacker_kem_sk = None
     flipped_info = None
@@ -287,15 +316,35 @@ def run_hybrid_mitm_simulation(
         hacker_kem_sk = kem_cls.generate()
         hacker_kem_pk_raw = hacker_kem_sk.public_key().public_bytes_raw()
         wire_kem_pk_raw = hacker_kem_pk_raw
+        wire_kem_pk_fp = hashlib.sha256(hacker_kem_pk_raw).hexdigest()[:16]
         timeline.append(
-            f"[MITM] Chặn gói ServerHello -> thay thế pk_KEM_Server bằng pk_KEM_Adversary "
-            f"({len(hacker_kem_pk_raw):,} B)."
+            f"[WIRE/MITM] Chặn ServerHello -> tráo pk_KEM_Server ({server_kem_pk_fp}) "
+            f"thành pk_KEM_Adversary ({wire_kem_pk_fp})."
+        )
+    elif attack_mode == "forged_dsa_key" and enable_mldsa:
+        hacker_kem_sk = kem_cls.generate()
+        hacker_kem_pk_raw = hacker_kem_sk.public_key().public_bytes_raw()
+        wire_kem_pk_raw = hacker_kem_pk_raw
+        wire_kem_pk_fp = hashlib.sha256(hacker_kem_pk_raw).hexdigest()[:16]
+        rogue_dsa_sk = dsa_cls.generate()
+        rogue_dsa_pk_raw = rogue_dsa_sk.public_key().public_bytes_raw()
+        wire_dsa_pk_fp = hashlib.sha256(rogue_dsa_pk_raw).hexdigest()[:16]
+        forged_transcript = (
+            f"TLS1.3-PQC-HANDSHAKE||server={server_id}||kem={kem_name}||nonce=".encode("utf-8")
+            + session_nonce
+            + b"||pk_kem="
+            + wire_kem_pk_raw
+        )
+        wire_sig = rogue_dsa_sk.sign(forged_transcript)
+        timeline.append(
+            f"[WIRE/MITM] Chặn ServerHello -> tráo pk_KEM ({wire_kem_pk_fp}) và tự ký lại bằng "
+            f"cặp khóa {dsa_name} giả (Rogue FP={wire_dsa_pk_fp})."
         )
     elif attack_mode == "sig_bitflip" and enable_mldsa and wire_sig is not None:
         wire_sig, flip_idx, flip_label = flip_signature_region(wire_sig, dsa_name, sig_tamper_region)
         flipped_info = {"byte_index": flip_idx, "region": sig_tamper_region, "label": flip_label}
         timeline.append(
-            f"[MITM] Giữ nguyên pk_KEM nhưng đảo 1 bit chữ ký {dsa_name} tại {flip_label}."
+            f"[WIRE/MITM] Giữ nguyên pk_KEM nhưng đảo 1 bit chữ ký {dsa_name} tại {flip_label}."
         )
 
     # 3. Client verifies ML-DSA signature over (Transcript || received pk_KEM)
@@ -319,11 +368,11 @@ def run_hybrid_mitm_simulation(
 
         if not mldsa_verified:
             timeline.append(
-                f"[CLIENT] Xác minh {dsa_name} thất bại (InvalidSignature) trong "
-                f"{timings['dsa_verify_ms']:.3f} ms."
+                f"[CLIENT] Xác minh {dsa_name} theo Public Key tin cậy ({server_dsa_pk_fp}) thất bại "
+                f"(InvalidSignature, {timings['dsa_verify_ms']:.3f} ms)."
             )
             timeline.append(
-                "[CLIENT] Ngắt kết nối tại bước bắt tay — dừng trước khi đóng gói ML-KEM và không truyền dữ liệu."
+                "[CLIENT] Ngắt kết nối ngay tại bước bắt tay — không đóng gói ML-KEM và không gửi dữ liệu."
             )
             sig_len = len(server_sig) if server_sig else 0
             _, sample_ct = server_kem_pk.encapsulate()
@@ -343,10 +392,23 @@ def run_hybrid_mitm_simulation(
                 "confidentiality_leaked": False,
                 "client_ss_hex": None,
                 "mallory_ss_hex": None,
+                "mallory_to_server_ss_hex": None,
                 "server_ss_hex": None,
                 "mallory_decrypted": None,
+                "mitm_forged_payload": tampered_payload_bytes,
                 "server_received": None,
                 "aes_tag_valid": None,
+                "server_kem_pk_fp": server_kem_pk_fp,
+                "wire_kem_pk_fp": wire_kem_pk_fp,
+                "server_dsa_pk_fp": server_dsa_pk_fp,
+                "wire_dsa_pk_fp": wire_dsa_pk_fp,
+                "wire_sig_hex": wire_sig[:32].hex() if wire_sig else None,
+                "wire_sig_len": len(wire_sig) if wire_sig else 0,
+                "wire_kem_ct_hex": None,
+                "wire_aes_nonce_hex": None,
+                "wire_aes_ct_hex": None,
+                "wire_aes_tag_hex": None,
+                "tampered_byte_info": None,
                 "timings": {**timings, "kem_encap_ms": 0.0, "kem_decap_ms": 0.0},
                 "wire_metrics": {
                     "pk_kem_bytes": len(server_kem_pk_raw),
@@ -362,13 +424,13 @@ def run_hybrid_mitm_simulation(
                 "timeline": timeline,
             }
         timeline.append(
-            f"[CLIENT] Xác minh {dsa_name} hợp lệ trong {timings['dsa_verify_ms']:.3f} ms "
-            "-> Xác nhận khóa pk_KEM thuộc về Server hợp lệ."
+            f"[CLIENT] Xác minh {dsa_name} hợp lệ ({timings['dsa_verify_ms']:.3f} ms) "
+            f"-> Xác nhận pk_KEM ({wire_kem_pk_fp}) thuộc về Server thật."
         )
     else:
         timings["dsa_verify_ms"] = 0.0
         timeline.append(
-            "[CLIENT] Không có chữ ký ML-DSA để kiểm chứng -> chấp nhận trực tiếp pk_KEM nhận được."
+            f"[CLIENT] Không có chữ ký ML-DSA để kiểm chứng -> chấp nhận trực tiếp pk_KEM ({wire_kem_pk_fp})."
         )
 
     # 4. Client runs ML-KEM Encapsulation & AES-256-GCM encryption
@@ -380,26 +442,28 @@ def run_hybrid_mitm_simulation(
     aes_nonce = os.urandom(12)
     aes_ct_client = AESGCM(client_ss).encrypt(aes_nonce, payload_bytes, associated_data=b"PQC-DATA")
     timeline.append(
-        f"[CLIENT] Đóng gói {kem_name} (CT={len(ct_client):,} B, {timings['kem_encap_ms']:.3f} ms) "
-        f"-> Sinh khóa phiên AES-256 `{client_ss[:8].hex()}...` và mã hóa {len(payload_bytes)} B dữ liệu."
+        f"[CLIENT] Encapsulate {kem_name} (CT={len(ct_client):,} B, {timings['kem_encap_ms']:.3f} ms) "
+        f"-> Khóa phiên AES-256 `{client_ss[:8].hex()}...`, mã hóa {len(payload_bytes)} B dữ liệu."
     )
 
-    # 5. Transit Client -> Server (Hacker acts if MITM succeeded or payload tamper selected)
+    # 5. Transit Client -> Server (Adversary acts if MITM succeeded or payload tamper selected)
     hacker_ss: bytes | None = None
+    hacker_to_server_ss: bytes | None = None
     hacker_decrypted: bytes | None = None
     wire_ct_to_server = ct_client
     wire_nonce_to_server = aes_nonce
     wire_aes_to_server = aes_ct_client
+    tampered_byte_info: str | None = None
 
     if attack_mode == "mitm_kem_swap" and not enable_mldsa and hacker_kem_sk is not None:
         hacker_ss = hacker_kem_sk.decapsulate(ct_client)
         assert hacker_ss == client_ss
         hacker_decrypted = AESGCM(hacker_ss).decrypt(aes_nonce, aes_ct_client, associated_data=b"PQC-DATA")
         timeline.append(
-            f"[MITM] Giải gói CT bằng sk_KEM_Adversary -> thu được khóa phiên `{hacker_ss[:8].hex()}...`."
+            f"[WIRE/MITM] Giải gói CT bằng sk_KEM_Adversary -> khớp khóa phiên với Client `{hacker_ss[:8].hex()}...`."
         )
         timeline.append(
-            f"[MITM] Giải mã được bản rõ ({len(hacker_decrypted)} B) và thay thế bằng nội dung giả mạo."
+            f"[WIRE/MITM] Giải mã toàn bộ bản rõ ({len(hacker_decrypted)} B) và thay thế bằng nội dung giả mạo."
         )
         hacker_to_server_ss, wire_ct_to_server = server_kem_pk.encapsulate()
         wire_nonce_to_server = os.urandom(12)
@@ -407,14 +471,17 @@ def run_hybrid_mitm_simulation(
             wire_nonce_to_server, tampered_payload_bytes, associated_data=b"PQC-DATA"
         )
         timeline.append(
-            "[MITM] Mã hóa lại gói tin giả mạo bằng khóa phiên lập với Server thật và chuyển tiếp."
+            f"[WIRE/MITM] Lập phiên riêng với Server thật (khóa `{hacker_to_server_ss[:8].hex()}...`), "
+            "mã hóa lại gói tin giả mạo và chuyển tiếp."
         )
     elif attack_mode == "mitm_payload":
         corrupted = bytearray(wire_aes_to_server)
+        orig_byte = corrupted[0]
         corrupted[0] ^= 0xFF
+        tampered_byte_info = f"Byte 0: 0x{orig_byte:02x} -> 0x{corrupted[0]:02x}"
         wire_aes_to_server = bytes(corrupted)
         timeline.append(
-            "[MITM] Không có khóa phiên nên sửa trực tiếp 1 byte trong bản mã AES-256-GCM trên kênh truyền."
+            f"[WIRE/MITM] Không có khóa phiên -> đảo bit trực tiếp trong bản mã AES-256-GCM ({tampered_byte_info})."
         )
 
     # 6. Server decapsulates ML-KEM & decrypts AES-256-GCM
@@ -430,20 +497,20 @@ def run_hybrid_mitm_simulation(
         )
         aes_tag_valid = True
         timeline.append(
-            f"[SERVER] Giải gói {kem_name} ({timings['kem_decap_ms']:.3f} ms) và giải mã AES-256-GCM thành công "
+            f"[SERVER] Decapsulate {kem_name} ({timings['kem_decap_ms']:.3f} ms) và giải mã AES-256-GCM thành công "
             f"(Khóa phiên `{server_ss[:8].hex()}...`)."
         )
     except InvalidTag:
         aes_tag_valid = False
         timeline.append(
-            f"[SERVER] Giải gói {kem_name} ({timings['kem_decap_ms']:.3f} ms) nhưng xác thực thẻ AES-256-GCM thất bại (InvalidTag) -> hủy gói tin."
+            f"[SERVER] Decapsulate {kem_name} ({timings['kem_decap_ms']:.3f} ms) nhưng xác thực thẻ AES-256-GCM thất bại (InvalidTag) -> hủy gói tin."
         )
 
     compromised = (hacker_decrypted is not None) and aes_tag_valid and (server_received != payload_bytes)
     if compromised:
         timeline.append(
-            "[KẾT LUẬN] Server tiếp nhận gói tin đã bị chỉnh sửa mà không phát hiện — "
-            "cho thấy ML-KEM + AES khi thiếu chữ ký xác thực không ngăn được tấn công MITM tráo khóa."
+            "[KẾT LUẬN] Server tiếp nhận gói tin giả mạo mà không phát hiện — "
+            "chứng minh ML-KEM + AES khi thiếu ML-DSA không ngăn được tấn công MITM tráo khóa."
         )
 
     attack_blocked = (attack_mode != "none") and (not compromised) and (not aes_tag_valid)
@@ -468,10 +535,23 @@ def run_hybrid_mitm_simulation(
         "confidentiality_leaked": hacker_decrypted is not None,
         "client_ss_hex": client_ss.hex(),
         "mallory_ss_hex": hacker_ss.hex() if hacker_ss else None,
+        "mallory_to_server_ss_hex": hacker_to_server_ss.hex() if hacker_to_server_ss else None,
         "server_ss_hex": server_ss.hex(),
         "mallory_decrypted": hacker_decrypted,
+        "mitm_forged_payload": tampered_payload_bytes,
         "server_received": server_received,
         "aes_tag_valid": aes_tag_valid,
+        "server_kem_pk_fp": server_kem_pk_fp,
+        "wire_kem_pk_fp": wire_kem_pk_fp,
+        "server_dsa_pk_fp": server_dsa_pk_fp if enable_mldsa else None,
+        "wire_dsa_pk_fp": wire_dsa_pk_fp,
+        "wire_sig_hex": wire_sig[:32].hex() if wire_sig else None,
+        "wire_sig_len": len(wire_sig) if wire_sig else 0,
+        "wire_kem_ct_hex": ct_client[:32].hex(),
+        "wire_aes_nonce_hex": aes_nonce.hex(),
+        "wire_aes_ct_hex": aes_ct_client[:-16].hex(),
+        "wire_aes_tag_hex": aes_ct_client[-16:].hex(),
+        "tampered_byte_info": tampered_byte_info,
         "timings": timings,
         "wire_metrics": {
             "pk_kem_bytes": len(server_kem_pk_raw),
@@ -1513,26 +1593,64 @@ with tab1:
 
     # --- LIVE SIGN & VERIFY PLAYGROUND RIGHT INSIDE TAB 1 ---
     st.divider()
-    st.markdown(f"#### Ký số & Xác thực thông điệp với `{mod_info['name']}` (kèm Public Key & Private Key)")
+    st.markdown(f"#### Mô phỏng Ký số & Xác thực thực tế với `{mod_info['name']}` (Người gửi ↔ Người nhận)")
     st.caption(
-        "Nhập thông điệp bất kỳ, ký bằng cặp khóa hiện tại, xem đầy đủ Public Key / Private Key / Chữ ký và thử sửa 1 ký tự."
+        "Quy trình chuẩn ngoài thực tế: Người gửi ký văn bản hoặc tệp tin thật (PDF/DOCX/TXT/BIN) bằng Private Key, xuất tệp chữ ký (.sig) và Public Key (.pem); "
+        "Người nhận xác minh độc lập chỉ bằng Public Key và kiểm thử các tình huống giả mạo."
     )
 
-    src_key = f"tab1_msg_src_{key_tag}"
-    if src_key not in st.session_state:
-        st.session_state[src_key] = "Post Quantum Crypto"
+    col_sv_l, col_sv_r = st.columns([1.15, 1.35])
 
-    col_sv_l, col_sv_r = st.columns([1.15, 1.85])
+    # --------------------------------------------------------------------------
+    # PHÍA NGƯỜI GỬI (SIGNER — DÙNG PRIVATE KEY SK)
+    # --------------------------------------------------------------------------
     with col_sv_l:
-        msg_input = st.text_area(
-            "Thông điệp gốc cần ký (Message M)",
-            height=90,
-            key=src_key,
+        st.markdown("**1. Phía Người gửi (Signer — dùng Private Key SK)**")
+        input_mode = st.radio(
+            "Nguồn dữ liệu cần ký",
+            ["Văn bản (Text)", "Tệp tin thật (PDF, DOCX, TXT, BIN...)"],
+            horizontal=True,
+            key=f"tab1_in_mode_{key_tag}",
         )
-        if st.button("Ký số thông điệp (Sign)", type="primary", width="stretch", key=f"tab1_sign_btn_{key_tag}"):
-            msg_bytes = msg_input.encode("utf-8")
+
+        sign_payload: bytes | None = None
+        sign_label = ""
+        is_text_mode = input_mode.startswith("Văn bản")
+
+        if is_text_mode:
+            src_key = f"tab1_msg_src_{key_tag}"
+            if src_key not in st.session_state:
+                st.session_state[src_key] = "Post Quantum Crypto"
+            msg_input = st.text_area(
+                "Nội dung văn bản cần ký (Message M)",
+                height=105,
+                key=src_key,
+            )
+            sign_payload = msg_input.encode("utf-8")
+            sign_label = "message.txt"
+        else:
+            up_file = st.file_uploader(
+                "Tải lên tệp tin cần ký số",
+                key=f"tab1_file_up_{key_tag}",
+            )
+            if up_file is not None:
+                sign_payload = up_file.getvalue()
+                sign_label = up_file.name
+                st.caption(
+                    f"Tệp đã nạp: `{sign_label}` ({len(sign_payload):,} B) · "
+                    f"SHA-256: `{hashlib.sha256(sign_payload).hexdigest()[:20]}...`"
+                )
+
+        if st.button(
+            "Ký số bằng Private Key (Sign)",
+            type="primary",
+            width="stretch",
+            disabled=(sign_payload is None),
+            key=f"tab1_sign_btn_{key_tag}",
+        ):
+            assert sign_payload is not None
             t_s = time.perf_counter()
-            sig_bytes = k["priv"].sign(msg_bytes)
+            sig_bytes = k["priv"].sign(sign_payload)
             sign_ms = (time.perf_counter() - t_s) * 1000.0
             pub_pem = k["pub"].public_bytes(
                 serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
@@ -1540,9 +1658,18 @@ with tab1:
             priv_pem = k["priv"].private_bytes(
                 serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
             ).decode("ascii")
+            wrong_pub = mod_info["cls"].generate().public_key()
+            signed_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            sha256_orig = hashlib.sha256(sign_payload).hexdigest()
+
             st.session_state["tab1_sig"] = {
                 "key_tag": key_tag,
-                "orig_msg": msg_input,
+                "is_text": is_text_mode,
+                "source_name": sign_label,
+                "orig_bytes": sign_payload,
+                "orig_text": sign_payload.decode("utf-8", errors="replace") if is_text_mode else "",
+                "sha256": sha256_orig,
+                "signed_at": signed_at,
                 "sig": sig_bytes,
                 "sign_ms": sign_ms,
                 "pub_raw": k["pub_raw"],
@@ -1550,66 +1677,268 @@ with tab1:
                 "sk_expanded_bytes": bytes.fromhex(tr["sk_expanded_hex"]) if tr else k["priv_raw"],
                 "pub_pem": pub_pem,
                 "priv_pem": priv_pem,
+                "wrong_pub": wrong_pub,
+                "wrong_pub_fp": hashlib.sha256(wrong_pub.public_bytes_raw()).hexdigest()[:16],
+                "pub_fp": hashlib.sha256(k["pub_raw"]).hexdigest()[:16],
             }
-            st.session_state[f"tab1_recv_msg_{key_tag}"] = msg_input
+            if is_text_mode:
+                orig_t = sign_payload.decode("utf-8", errors="replace")
+                st.session_state[f"tab1_recv_msg_{key_tag}"] = (
+                    orig_t[:-1] + ("X" if orig_t[-1] != "X" else "Y")
+                ) if orig_t else "X"
 
-    sig_state = st.session_state.get("tab1_sig")
+        sig_state = st.session_state.get("tab1_sig")
+        if sig_state and sig_state.get("key_tag") == key_tag:
+            st.caption(
+                f"Đã ký `{sig_state['source_name']}` lúc `{sig_state['signed_at']}` · "
+                f"SHA-256: `{sig_state['sha256'][:20]}...`"
+            )
+            dl1, dl2, dl3 = st.columns(3)
+            with dl1:
+                st.download_button(
+                    f"1. Tệp gốc ({sig_state['source_name']})",
+                    data=sig_state["orig_bytes"],
+                    file_name=sig_state["source_name"],
+                    mime="text/plain" if sig_state["is_text"] else "application/octet-stream",
+                    width="stretch",
+                    key=f"dl_orig_{key_tag}",
+                )
+            with dl2:
+                st.download_button(
+                    "2. Chữ ký (.sig)",
+                    data=sig_state["sig"],
+                    file_name=f"{sig_state['source_name']}.sig",
+                    mime="application/octet-stream",
+                    width="stretch",
+                    key=f"dl_sig_{key_tag}",
+                )
+            with dl3:
+                st.download_button(
+                    "3. Public Key (.pem)",
+                    data=sig_state["pub_pem"].encode("ascii"),
+                    file_name=f"{mod_info['name'].lower()}_public.pem",
+                    mime="application/x-pem-file",
+                    width="stretch",
+                    key=f"dl_pem_{key_tag}",
+                )
+
+    # --------------------------------------------------------------------------
+    # PHÍA NGƯỜI NHẬN (VERIFIER — CHỈ DÙNG PUBLIC KEY PK)
+    # --------------------------------------------------------------------------
+    ver_ms_display: float | None = None
+    with col_sv_r:
+        st.markdown("**2. Phía Người nhận (Verifier — chỉ dùng Public Key PK)**")
+        verify_mode = st.radio(
+            "Cách thức xác minh",
+            ["Kiểm thử nhanh gói vừa ký", "Xác minh độc lập từ tệp tải lên (.sig + .pem)"],
+            horizontal=True,
+            key=f"tab1_ver_mode_{key_tag}",
+        )
+
+        if verify_mode.startswith("Kiểm thử nhanh"):
+            if sig_state and sig_state.get("key_tag") == key_tag:
+                test_case = st.selectbox(
+                    "Tình huống kiểm chứng phía Người nhận",
+                    [
+                        "1. Nguyên vẹn (Dữ liệu gốc + Chữ ký gốc + Đúng Public Key)",
+                        "2. Dữ liệu bị chỉnh sửa trên đường truyền",
+                        "3. Chữ ký σ bị hỏng (đảo 1 bit: σ[0] XOR 0x01)",
+                        "4. Dùng sai Public Key (PK của thực thể khác)",
+                    ],
+                    key=f"tab1_ver_case_{key_tag}",
+                )
+
+                recv_bytes = sig_state["orig_bytes"]
+                used_sig = sig_state["sig"]
+                used_pub = k["pub"]
+                used_pk_fp = sig_state["pub_fp"]
+                tamper_desc = "Dữ liệu, chữ ký và Public Key đều khớp với bản đã ký."
+
+                if test_case.startswith("2."):
+                    if sig_state["is_text"]:
+                        recv_key = f"tab1_recv_msg_{key_tag}"
+                        if recv_key not in st.session_state:
+                            orig_t = sig_state["orig_text"]
+                            st.session_state[recv_key] = (orig_t[:-1] + ("X" if orig_t[-1] != "X" else "Y")) if orig_t else "X"
+                        recv_txt = st.text_area(
+                            "Chỉnh sửa trực tiếp nội dung người nhận nhận được (gõ lại bản gốc để kiểm chứng VALID)",
+                            height=80,
+                            key=recv_key,
+                        )
+                        recv_bytes = recv_txt.encode("utf-8")
+                    else:
+                        mut = bytearray(sig_state["orig_bytes"] if sig_state["orig_bytes"] else b"\x00")
+                        mut[-1] ^= 0x01
+                        recv_bytes = bytes(mut)
+                        st.caption("Đã tự động đảo 1 bit ở byte cuối cùng của tệp tin nhận được (`b[-1] XOR 0x01`).")
+                    tamper_desc = (
+                        "Nội dung đã khôi phục khớp hoàn toàn với bản gốc đã ký."
+                        if recv_bytes == sig_state["orig_bytes"]
+                        else "Nội dung dữ liệu đã thay đổi so với bản gốc đã ký."
+                    )
+                sig_flip_info: dict[str, Any] | None = None
+                if test_case.startswith("3."):
+                    sig_len_cur = len(sig_state["sig"])
+                    layout_cur = ML_DSA_SIG_LAYOUT[mod_info["name"]]
+                    flip_byte_idx = 0
+                    flip_bit_idx = 0
+                    mut_sig = bytearray(sig_state["sig"])
+                    orig_byte = mut_sig[flip_byte_idx]
+                    bit_mask = 1 << flip_bit_idx
+                    mut_sig[flip_byte_idx] = orig_byte ^ bit_mask
+                    corrupt_byte = mut_sig[flip_byte_idx]
+                    used_sig = bytes(mut_sig)
+                    region_name = f"c̃ (Challenge · Byte 0–{layout_cur['c_tilde'] - 1})"
+
+                    sig_flip_info = {
+                        "byte_idx": flip_byte_idx,
+                        "bit_idx": flip_bit_idx,
+                        "bit_mask": bit_mask,
+                        "orig_byte": orig_byte,
+                        "corrupt_byte": corrupt_byte,
+                        "region_name": region_name,
+                        "sig_len": sig_len_cur,
+                    }
+                    tamper_desc = "Dữ liệu gốc không đổi nhưng 1 bit tại σ[0] (Bit #0, vùng c̃) đã bị sai lệch."
+                elif test_case.startswith("4."):
+                    used_pub = sig_state["wrong_pub"]
+                    used_pk_fp = sig_state["wrong_pub_fp"]
+                    tamper_desc = "Dữ liệu và chữ ký không đổi nhưng xác minh bằng Public Key của chủ thể khác."
+
+                recv_sha256 = hashlib.sha256(recv_bytes).hexdigest()
+                t_v = time.perf_counter()
+                try:
+                    used_pub.verify(used_sig, recv_bytes)
+                    ver_ms_display = (time.perf_counter() - t_v) * 1000.0
+                    is_valid = True
+                except InvalidSignature:
+                    ver_ms_display = (time.perf_counter() - t_v) * 1000.0
+                    is_valid = False
+
+                if is_valid:
+                    st.success(
+                        f"**XÁC THỰC HỢP LỆ (VALID)** · Verify: `{ver_ms_display:.3f} ms` · {tamper_desc}"
+                    )
+                else:
+                    st.error(
+                        f"**TỪ CHỐI CHỮ KÝ (`InvalidSignature`)** · Verify: `{ver_ms_display:.3f} ms` · {tamper_desc}"
+                    )
+
+                if sig_flip_info is not None:
+                    b_idx = sig_flip_info["byte_idx"]
+                    bit_i = sig_flip_info["bit_idx"]
+                    o_b = sig_flip_info["orig_byte"]
+                    c_b = sig_flip_info["corrupt_byte"]
+                    o_bin = f"{o_b:08b}"
+                    c_bin = f"{c_b:08b}"
+                    pos_in_str = 7 - bit_i  # index 0 = MSB (bit 7), index 7 = LSB (bit 0)
+
+                    def _hl_bin(bits_str: str, color: str) -> str:
+                        return (
+                            f"{bits_str[:pos_in_str]}"
+                            f'<span style="background:{color};color:#0B1120;font-weight:800;'
+                            f'padding:0 3px;border-radius:3px;">{bits_str[pos_in_str]}</span>'
+                            f"{bits_str[pos_in_str + 1:]}"
+                        )
+
+                    win_start = max(0, b_idx - 4)
+                    win_end = min(sig_flip_info["sig_len"], b_idx + 6)
+                    orig_win_parts = []
+                    corr_win_parts = []
+                    for i_w in range(win_start, win_end):
+                        h_o = f"{sig_state['sig'][i_w]:02x}"
+                        h_c = f"{used_sig[i_w]:02x}"
+                        if i_w == b_idx:
+                            orig_win_parts.append(
+                                f'<span style="background:{C_GREEN};color:#0B1120;font-weight:800;'
+                                f'padding:0 3px;border-radius:3px;">{h_o}</span>'
+                            )
+                            corr_win_parts.append(
+                                f'<span style="background:{C_RED};color:#FFFFFF;font-weight:800;'
+                                f'padding:0 3px;border-radius:3px;">{h_c}</span>'
+                            )
+                        else:
+                            orig_win_parts.append(h_o)
+                            corr_win_parts.append(h_c)
+                    prefix_dots = "... " if win_start > 0 else ""
+                    suffix_dots = " ..." if win_end < sig_flip_info["sig_len"] else ""
+
+                    st.markdown(
+                        f'<div style="background:#0F172A;border:1px solid {C_RED};border-left:4px solid {C_RED};'
+                        f'border-radius:8px;padding:10px 14px;margin:6px 0 10px 0;'
+                        f'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;line-height:1.65;color:#E2E8F0;">'
+                        f'<div style="font-weight:700;color:#FCA5A5;margin-bottom:4px;">'
+                        f'SOI VỊ TRÍ 1 BIT BỊ HỎNG TRONG CHỮ KÝ σ ({sig_flip_info["sig_len"]:,} B = {sig_flip_info["sig_len"] * 8:,} bits)</div>'
+                        f'<div>Vị trí hỏng  : <b>Byte #{b_idx}</b> · <b>Bit #{bit_i}</b> (XOR <code>0x{sig_flip_info["bit_mask"]:02x}</code>) · Vùng <b>{sig_flip_info["region_name"]}</b></div>'
+                        f'<div>Byte gốc     : <code>0x{o_b:02x}</code> &nbsp;=&nbsp; {_hl_bin(o_bin, C_GREEN)}</div>'
+                        f'<div>Byte bị hỏng : <code>0x{c_b:02x}</code> &nbsp;=&nbsp; {_hl_bin(c_bin, C_RED)} &nbsp;<span style="color:#FCA5A5;">(lệch đúng 1 bit)</span></div>'
+                        f'<div style="margin-top:6px;padding-top:6px;border-top:1px solid #1E293B;">'
+                        f'<div>Hex gốc  [{win_start}..{win_end - 1}]: {prefix_dots}{" ".join(orig_win_parts)}{suffix_dots}</div>'
+                        f'<div>Hex hỏng [{win_start}..{win_end - 1}]: {prefix_dots}{" ".join(corr_win_parts)}{suffix_dots}</div>'
+                        f'</div></div>',
+                        unsafe_allow_html=True,
+                    )
+
+                hash_match = recv_sha256 == sig_state["sha256"]
+                pk_match = used_pk_fp == sig_state["pub_fp"]
+                st.code(
+                    f"SHA-256 gốc      : {sig_state['sha256'][:32]}...\n"
+                    f"SHA-256 nhận được: {recv_sha256[:32]}...  ({'KHỚP' if hash_match else 'SAI LỆCH'})\n"
+                    f"Public Key FP    : {used_pk_fp}  ({'Đúng PK người ký' if pk_match else 'Sai PK — khác chủ thể'})",
+                    language="text",
+                )
+            else:
+                st.info("Bấm **Ký số bằng Private Key (Sign)** ở cột trái để tạo chữ ký và kiểm chứng ở phía Người nhận.")
+        else:
+            st.caption("Tải về đúng 3 tệp (1. Tệp gốc, 2. Chữ ký `.sig`, 3. Public Key `.pem`) ở bên trái rồi tải lên tương ứng bên dưới. Bạn có thể mở tệp gốc sửa 1 ký tự rồi tải lại để kiểm chứng từ chối chữ ký.")
+            u_data = st.file_uploader("1. Tệp dữ liệu gốc cần xác minh (vd: message.txt, PDF, DOCX...)", key=f"ind_data_{key_tag}")
+            u_sig = st.file_uploader("2. Tệp chữ ký rời (.sig)", key=f"ind_sig_{key_tag}")
+            u_pem = st.file_uploader("3. Tệp Public Key (.pem)", key=f"ind_pem_{key_tag}")
+            if st.button(
+                "Xác minh độc lập (Verify)",
+                type="primary",
+                width="stretch",
+                disabled=not (u_data and u_sig and u_pem),
+                key=f"ind_ver_btn_{key_tag}",
+            ):
+                data_bytes = u_data.getvalue()
+                sig_upload_bytes = u_sig.getvalue()
+                pem_upload_bytes = u_pem.getvalue()
+                data_sha = hashlib.sha256(data_bytes).hexdigest()
+                try:
+                    loaded_pk = serialization.load_pem_public_key(pem_upload_bytes)
+                    t_v = time.perf_counter()
+                    loaded_pk.verify(sig_upload_bytes, data_bytes)
+                    v_ms = (time.perf_counter() - t_v) * 1000.0
+                    st.success(
+                        f"**XÁC THỰC ĐỘC LẬP HỢP LỆ (VALID)** · Verify: `{v_ms:.3f} ms` · "
+                        f"Tệp `{u_data.name}` ({len(data_bytes):,} B · SHA-256: `{data_sha[:16]}...`) "
+                        f"khớp chữ ký `{u_sig.name}` và Public Key `{u_pem.name}`."
+                    )
+                except InvalidSignature:
+                    extra_hint = ""
+                    if u_data.name.endswith(".signed.json"):
+                        extra_hint = " (Lưu ý: bạn đang tải lên tệp `.signed.json`, không phải tệp dữ liệu gốc `message.txt` đã ký!)"
+                    st.error(
+                        f"**TỪ CHỐI CHỮ KÝ (`InvalidSignature`)** · Tệp `{u_data.name}` ({len(data_bytes):,} B · "
+                        f"SHA-256: `{data_sha[:16]}...`) đã bị thay đổi, chữ ký hỏng hoặc không khớp Public Key `{u_pem.name}`.{extra_hint}"
+                    )
+                except Exception as exc:
+                    st.error(f"Không thể đọc tệp khóa/chữ ký hợp lệ: `{exc}`")
+
+    # --------------------------------------------------------------------------
+    # THÔNG SỐ & BÓC TÁCH CẤU TRÚC CHỮ KÝ σ
+    # --------------------------------------------------------------------------
     if sig_state and sig_state.get("key_tag") == key_tag:
         sig_bytes = sig_state["sig"]
-        orig_msg = sig_state["orig_msg"]
         layout_s = ML_DSA_SIG_LAYOUT[mod_info["name"]]
         z_len = len(sig_bytes) - layout_s["c_tilde"] - layout_s["h_tail"]
 
-        with col_sv_r:
-            recv_key = f"tab1_recv_msg_{key_tag}"
-            if recv_key not in st.session_state:
-                st.session_state[recv_key] = orig_msg
-
-            c_btn1, c_btn2 = st.columns(2)
-            with c_btn1:
-                if st.button("Sửa 1 ký tự (Test giả mạo)", width="stretch", key=f"tab1_tamper_btn_{key_tag}"):
-                    cur_txt = st.session_state[recv_key]
-                    if cur_txt:
-                        ch0 = cur_txt[-1]
-                        repl = "X" if ch0 != "X" else "Y"
-                        st.session_state[recv_key] = cur_txt[:-1] + repl
-                    else:
-                        st.session_state[recv_key] = "X"
-                    st.rerun()
-            with c_btn2:
-                if st.button("Khôi phục thông điệp gốc", width="stretch", key=f"tab1_restore_btn_{key_tag}"):
-                    st.session_state[recv_key] = orig_msg
-                    st.rerun()
-
-            recv_msg = st.text_area(
-                "Thông điệp phía người nhận dùng để Verify (có thể tự sửa trực tiếp)",
-                height=90,
-                key=recv_key,
-            )
-
-            t_v = time.perf_counter()
-            try:
-                k["pub"].verify(sig_bytes, recv_msg.encode("utf-8"))
-                ver_ms = (time.perf_counter() - t_v) * 1000.0
-                is_valid = True
-            except InvalidSignature:
-                ver_ms = (time.perf_counter() - t_v) * 1000.0
-                is_valid = False
-
-            if is_valid:
-                st.success(
-                    f"XÁC THỰC HỢP LỆ (VALID) · Verify: {ver_ms:.3f} ms · Thông điệp nguyên vẹn 100% và khớp Public Key `{mod_info['name']}`."
-                )
-            else:
-                st.error(
-                    f"TỪ CHỐI CHỮ KÝ (InvalidSignature) · Verify: {ver_ms:.3f} ms · Phát hiện thông điệp đã bị thay đổi so với bản gốc đã ký!"
-                )
-
         sm1, sm2, sm3, sm4 = st.columns(4)
         sm1.metric("Thời gian Ký (Sign)", f"{sig_state['sign_ms']:.3f} ms")
-        sm2.metric("Thời gian Verify", f"{ver_ms:.3f} ms")
+        sm2.metric("Thời gian Verify", f"{ver_ms_display:.3f} ms" if ver_ms_display is not None else "—")
         sm3.metric("Chữ ký σ", f"{len(sig_bytes):,} B")
-        sm4.metric("PK / Seed SK", f"{len(sig_state['pub_raw']):,} B / {len(sig_state['priv_raw'])} B")
+        sm4.metric("Kích thước dữ liệu", f"{len(sig_state['orig_bytes']):,} B")
 
         _render_byte_bar([
             ("c̃ (Challenge)", layout_s["c_tilde"], C_AMBER),
@@ -1617,55 +1946,53 @@ with tab1:
             ("h (Hint)", layout_s["h_tail"], C_GREEN),
         ])
 
-        fmt = st.radio(
-            "Định dạng hiển thị Chữ ký, Public Key & Private Key cho phiên ký này",
-            ["Hex", "Base64", "PEM (SPKI / PKCS#8)"],
-            horizontal=True,
-            key=f"tab1_sig_fmt_{key_tag}",
-        )
-        sig_disp = sig_bytes.hex() if fmt == "Hex" else base64.b64encode(sig_bytes).decode("ascii")
-        sig_unit = "hex chars" if fmt == "Hex" else "Base64 chars"
-        st.text_area(
-            f"Chữ ký số σ cho thông điệp \"{orig_msg[:48]}\" ({len(sig_bytes):,} B · {len(sig_disp):,} {sig_unit})",
-            value=sig_disp,
-            height=95,
-            key=f"tab1_sig_out_{key_tag}_{fmt}",
-        )
+        with st.expander("Xem chi tiết Chữ ký σ, Public Key & Private Key (Hex / Base64 / PEM)", expanded=False):
+            fmt = st.radio(
+                "Định dạng hiển thị",
+                ["Hex", "Base64", "PEM (SPKI / PKCS#8)"],
+                horizontal=True,
+                key=f"tab1_sig_fmt_{key_tag}",
+            )
+            sig_disp = sig_bytes.hex() if fmt == "Hex" else base64.b64encode(sig_bytes).decode("ascii")
+            sig_unit = "hex chars" if fmt == "Hex" else "Base64 chars"
+            st.text_area(
+                f"Chữ ký số σ cho \"{sig_state['source_name']}\" ({len(sig_bytes):,} B · {len(sig_disp):,} {sig_unit})",
+                value=sig_disp,
+                height=95,
+                key=f"tab1_sig_out_{key_tag}_{fmt}",
+            )
 
-        col_kout_pub, col_kout_sk = st.columns(2)
-        with col_kout_pub:
-            if fmt == "Hex":
-                pk_val = sig_state["pub_raw"].hex()
-                pk_lbl = f"Public Key (PK) dùng để Verify — Raw Hex ({len(sig_state['pub_raw']):,} B)"
-            elif fmt == "Base64":
-                pk_val = base64.b64encode(sig_state["pub_raw"]).decode("ascii")
-                pk_lbl = f"Public Key (PK) dùng để Verify — Base64 ({len(sig_state['pub_raw']):,} B)"
-            else:
-                pk_val = sig_state["pub_pem"]
-                pk_lbl = f"Public Key (PK) dùng để Verify — PEM SPKI ({len(k['pub_der']):,} B DER)"
-            st.text_area(pk_lbl, value=pk_val, height=130, key=f"tab1_msg_pk_{key_tag}_{fmt}")
+            col_kout_pub, col_kout_sk = st.columns(2)
+            with col_kout_pub:
+                if fmt == "Hex":
+                    pk_val = sig_state["pub_raw"].hex()
+                    pk_lbl = f"Public Key (PK) — Raw Hex ({len(sig_state['pub_raw']):,} B)"
+                elif fmt == "Base64":
+                    pk_val = base64.b64encode(sig_state["pub_raw"]).decode("ascii")
+                    pk_lbl = f"Public Key (PK) — Base64 ({len(sig_state['pub_raw']):,} B)"
+                else:
+                    pk_val = sig_state["pub_pem"]
+                    pk_lbl = f"Public Key (PK) — PEM SPKI ({len(k['pub_der']):,} B DER)"
+                st.text_area(pk_lbl, value=pk_val, height=130, key=f"tab1_msg_pk_{key_tag}_{fmt}")
 
-        with col_kout_sk:
-            sk_exp_b = sig_state["sk_expanded_bytes"]
-            if fmt == "Hex":
-                sk_val = (
-                    f"[Seed ξ (32 B lưu đĩa)]\n{sig_state['priv_raw'].hex()}\n\n"
-                    f"[Expanded SK ({len(sk_exp_b):,} B trong RAM)]\n{sk_exp_b.hex()}"
-                )
-                sk_lbl = f"Private Key (SK) đã dùng để Ký — Seed 32 B + Expanded SK ({len(sk_exp_b):,} B) Hex"
-            elif fmt == "Base64":
-                sk_val = (
-                    f"[Seed ξ (32 B lưu đĩa)]\n{base64.b64encode(sig_state['priv_raw']).decode('ascii')}\n\n"
-                    f"[Expanded SK ({len(sk_exp_b):,} B trong RAM)]\n{base64.b64encode(sk_exp_b).decode('ascii')}"
-                )
-                sk_lbl = f"Private Key (SK) đã dùng để Ký — Base64 ({len(sk_exp_b):,} B)"
-            else:
-                sk_val = sig_state["priv_pem"]
-                sk_lbl = f"Private Key (SK) đã dùng để Ký — PEM PKCS#8 ({len(k['priv_der'])} B DER)"
-            st.text_area(sk_lbl, value=sk_val, height=130, key=f"tab1_msg_sk_{key_tag}_{fmt}")
-    else:
-        with col_sv_r:
-            st.info("Bấm **Ký số thông điệp (Sign)** bên trái để ký thông điệp, xem đầy đủ **Chữ ký σ + Public Key + Private Key** và kiểm chứng sửa đổi 1 ký tự.")
+            with col_kout_sk:
+                sk_exp_b = sig_state["sk_expanded_bytes"]
+                if fmt == "Hex":
+                    sk_val = (
+                        f"[Seed ξ (32 B lưu đĩa)]\n{sig_state['priv_raw'].hex()}\n\n"
+                        f"[Expanded SK ({len(sk_exp_b):,} B trong RAM)]\n{sk_exp_b.hex()}"
+                    )
+                    sk_lbl = f"Private Key (SK) — Seed 32 B + Expanded SK ({len(sk_exp_b):,} B) Hex"
+                elif fmt == "Base64":
+                    sk_val = (
+                        f"[Seed ξ (32 B lưu đĩa)]\n{base64.b64encode(sig_state['priv_raw']).decode('ascii')}\n\n"
+                        f"[Expanded SK ({len(sk_exp_b):,} B trong RAM)]\n{base64.b64encode(sk_exp_b).decode('ascii')}"
+                    )
+                    sk_lbl = f"Private Key (SK) — Base64 ({len(sk_exp_b):,} B)"
+                else:
+                    sk_val = sig_state["priv_pem"]
+                    sk_lbl = f"Private Key (SK) — PEM PKCS#8 ({len(k['priv_der'])} B DER)"
+                st.text_area(sk_lbl, value=sk_val, height=130, key=f"tab1_msg_sk_{key_tag}_{fmt}")
 
     with st.expander("Bảng đối chiếu kích thước khóa & payload: Cổ điển vs ML-KEM (FIPS 203) vs ML-DSA (FIPS 204)", expanded=True):
         key_comp_data = [
@@ -1688,21 +2015,6 @@ with tab2:
     st.markdown("#### Phân tích vai trò bảo mật: `ML-DSA (FIPS 204)` và `ML-KEM (FIPS 203)` trước tấn công MITM")
 
     scenario_presets = {
-        "Định tuyến Core Gateway (10.0.0.1 -> 10.0.0.2)": {
-            "short_name": "Cấu hình Router R1",
-            "payload": (
-                "hostname Core-R1\n"
-                "interface GigabitEthernet0/0/0\n"
-                " ip address 192.168.1.1 255.255.255.0\n"
-                "ip route 0.0.0.0 0.0.0.0 10.0.0.1"
-            ),
-            "mitm_tamper": (
-                "10.0.0.1",
-                "10.0.0.2  ! [MITM: Thay doi Gateway]",
-            ),
-            "server_id": "core-r1.gateway.local",
-            "lang": "text",
-        },
         "Giao dịch chuyển khoản (A -> B, 50,000,000 VND)": {
             "short_name": "Lệnh chuyển khoản",
             "payload": (
@@ -1715,9 +2027,24 @@ with tab2:
             ),
             "mitm_tamper": (
                 "Den TK  : 1029384756 - Tai khoan B",
-                "Den TK  : 9999888877 - [MITM: Sua tai khoan]",
+                "Den TK  : 9999888877 - Tai khoan ke tan cong",
             ),
             "server_id": "api-gateway.bank.local",
+            "lang": "text",
+        },
+        "Định tuyến Core Gateway (10.0.0.1 -> 10.0.0.2)": {
+            "short_name": "Cấu hình Router R1",
+            "payload": (
+                "hostname Core-R1\n"
+                "interface GigabitEthernet0/0/0\n"
+                " ip address 192.168.1.1 255.255.255.0\n"
+                "ip route 0.0.0.0 0.0.0.0 10.0.0.1"
+            ),
+            "mitm_tamper": (
+                "10.0.0.1",
+                "10.0.0.2  ! [MITM: Chuyen huong Gateway]",
+            ),
+            "server_id": "core-r1.gateway.local",
             "lang": "text",
         },
     }
@@ -1732,38 +2059,26 @@ with tab2:
         sub_tab_mitm, sub_tab_wb = st.container(), None
 
     # --------------------------------------------------------------------------
-    # SUB-TAB 2A: 3-MODE MITM PROTOCOL SIMULATION
+    # SUB-TAB 2A: REALISTIC TLS 1.3 PQC ATTACK & DEFENSE SIMULATION
     # --------------------------------------------------------------------------
     with sub_tab_mitm:
-        st.markdown(
-            f'<div style="display:flex;gap:10px;flex-wrap:wrap;margin:2px 0 14px 0;font-size:12.5px;">'
-            f'<span style="padding:4px 10px;border-radius:6px;background:#111827;border:1px solid {C_BLUE};color:#E2E8F0;">'
-            f'<b style="color:{C_BLUE};">ML-DSA (FIPS 204):</b> Ký xác thực danh tính &amp; chống sửa <i>(không mã hóa)</i></span>'
-            f'<span style="padding:4px 10px;border-radius:6px;background:#111827;border:1px solid {C_CYAN};color:#E2E8F0;">'
-            f'<b style="color:{C_CYAN};">ML-KEM (FIPS 203):</b> Trao đổi khóa bí mật chung 32B qua mạng</span>'
-            f'<span style="padding:4px 10px;border-radius:6px;background:#111827;border:1px solid {C_GREEN};color:#E2E8F0;">'
-            f'<b style="color:{C_GREEN};">AES-256-GCM:</b> Dùng khóa 32B của ML-KEM để trực tiếp mã hóa dữ liệu</span>'
-            f'</div>',
-            unsafe_allow_html=True,
-        )
-
-        c_ctrl1, c_ctrl2, c_ctrl3 = st.columns([1.25, 1.45, 1.3])
-        with c_ctrl1:
+        c_def, c_atk = st.columns([1.15, 1.15], gap="large")
+        with c_def:
+            st.markdown("**1. Cấu hình hệ thống & Phòng thủ (Defense)**")
             selected_scenario_name = st.selectbox(
-                "1. Kịch bản truyền tin",
+                "Kịch bản truyền tin",
                 list(scenario_presets.keys()),
                 index=0,
                 key="hybrid_scenario_sel",
             )
             cur_scenario = scenario_presets[selected_scenario_name]
 
-        with c_ctrl2:
             defense_mode = st.radio(
-                "2. Chế độ bảo vệ kênh",
+                "Cơ chế bảo vệ kênh truyền",
                 [
-                    "Chỉ ML-KEM + AES (thiếu ML-DSA)",
-                    f"Chỉ {mod_info['name']} (thiếu ML-KEM + AES)",
-                    f"Đủ cả hai: ML-KEM + {mod_info['name']}",
+                    "Chỉ ML-KEM + AES-256-GCM (Thiếu xác thực ML-DSA)",
+                    f"Chỉ {mod_info['name']} (Thiếu mã hóa ML-KEM + AES)",
+                    f"TLS 1.3 PQC đầy đủ: ML-KEM + {mod_info['name']} + AES-256-GCM",
                 ],
                 index=0,
                 key="hybrid_defense_radio",
@@ -1771,59 +2086,84 @@ with tab2:
             enable_mlkem = not defense_mode.startswith(f"Chỉ {mod_info['name']}")
             enable_mldsa = not defense_mode.startswith("Chỉ ML-KEM")
 
-        with c_ctrl3:
-            attack_options = {
-                "Tráo khóa công khai KEM / giả mạo (MITM)": "mitm_kem_swap",
-                "Không can thiệp (Chỉ nghe lén thụ động)": "none",
-                "Sửa 1 byte dữ liệu trên đường truyền": "mitm_payload",
-                "Đảo 1 bit chữ ký ML-DSA": "sig_bitflip",
-            }
+        with c_atk:
+            st.markdown("**2. Mô hình tấn công trên mạng (Adversary / MITM)**")
+            if enable_mlkem and not enable_mldsa:
+                attack_options = {
+                    "MITM tráo khóa pk_KEM & sửa nội dung gói tin": "mitm_kem_swap",
+                    "Nghe lén thụ động trên mạng (Passive Sniffing)": "none",
+                    "Can thiệp sửa 1 byte bản mã AES-256-GCM": "mitm_payload",
+                }
+                atk_radio_key = "hybrid_attack_kem_only"
+            elif not enable_mlkem and enable_mldsa:
+                attack_options = {
+                    "Nghe lén thụ động bản rõ trên mạng": "none",
+                    "Sửa nội dung bản rõ trên đường truyền": "mitm_payload",
+                    f"Sửa nội dung & tự ký lại bằng khóa {mod_info['name']} giả": "forged_dsa_key",
+                    f"Đảo 1 bit trong chữ ký {mod_info['name']}": "sig_bitflip",
+                }
+                atk_radio_key = "hybrid_attack_dsa_only"
+            else:
+                attack_options = {
+                    "MITM tráo khóa pk_KEM trong ServerHello": "mitm_kem_swap",
+                    f"MITM tráo pk_KEM & tự ký giả bằng khóa {mod_info['name']} giả": "forged_dsa_key",
+                    "Can thiệp sửa 1 byte bản mã AES-256-GCM": "mitm_payload",
+                    f"Đảo 1 bit trong chữ ký {mod_info['name']}": "sig_bitflip",
+                    "Nghe lén thụ động (Không can thiệp)": "none",
+                }
+                atk_radio_key = "hybrid_attack_full"
+
             attack_label = st.radio(
-                "3. Kịch bản tấn công (Adversary)",
+                "Hành động của bên tấn công",
                 list(attack_options.keys()),
                 index=0,
-                key="hybrid_attack_radio",
+                key=atk_radio_key,
             )
             attack_mode = attack_options[attack_label]
 
-        with st.expander("Tùy chỉnh nâng cao (mức ML-KEM, vùng lật bit & nội dung gói tin)", expanded=False):
-            ca1, ca2 = st.columns([1, 2])
-            with ca1:
+            c_k1, c_k2 = st.columns([1.2, 1.0])
+            with c_k1:
                 selected_kem = st.selectbox(
                     "Module ML-KEM (FIPS 203)",
                     ["ML-KEM-768", "ML-KEM-1024"],
                     index=0,
                     key="hybrid_kem_sel",
+                    disabled=(not enable_mlkem),
                 )
-                sig_region = "c_tilde"
-                if attack_mode == "sig_bitflip":
-                    region_map = {
-                        "Vùng Challenge c̃ (đầu chữ ký)": "c_tilde",
-                        "Vùng Vector z (giữa chữ ký)": "z",
-                        "Vùng Hint h (cuối chữ ký)": "h",
-                    }
-                    sig_region = region_map[st.selectbox("Vùng lật 1 bit", list(region_map.keys()), key="hybrid_sig_reg")]
-                if st.button("Sinh bộ khóa mới & chạy lại", width="stretch"):
+            with c_k2:
+                st.markdown("<div style='height:27px'></div>", unsafe_allow_html=True)
+                if st.button("Chạy phiên mới (Sinh khóa)", width="stretch", key="hybrid_rerun_btn"):
                     st.session_state["hybrid_rerun_nonce"] += 1
-            with ca2:
-                admin_payload = st.text_area(
-                    "Nội dung gói tin gốc Client gửi đi",
-                    value=cur_scenario["payload"],
-                    height=125,
-                    key=f"hybrid_payload_{cur_scenario['server_id']}",
-                )
 
         old_part, new_part = cur_scenario["mitm_tamper"]
-        tampered_text = (
-            admin_payload.replace(old_part, new_part)
-            if old_part in admin_payload
-            else admin_payload + "\n! [MITM_INJECTED]"
+        default_tampered = (
+            cur_scenario["payload"].replace(old_part, new_part)
+            if old_part in cur_scenario["payload"]
+            else cur_scenario["payload"] + "\n[MITM_INJECTED]"
         )
 
+        with st.expander("Tùy chỉnh nội dung gói tin gốc & gói giả mạo của MITM", expanded=False):
+            ce1, ce2 = st.columns(2)
+            with ce1:
+                admin_payload = st.text_area(
+                    "Nội dung gốc Client gửi",
+                    value=cur_scenario["payload"],
+                    height=135,
+                    key=f"hybrid_payload_{cur_scenario['server_id']}",
+                )
+            with ce2:
+                tampered_text = st.text_area(
+                    "Nội dung giả mạo MITM muốn tiêm vào",
+                    value=default_tampered,
+                    height=135,
+                    key=f"hybrid_tampered_{cur_scenario['server_id']}",
+                )
+
+        sig_region = "c_tilde"
         cache_key = (
             selected_scenario_name, selected_kem, mod_info["name"],
-            enable_mlkem, enable_mldsa, attack_mode, sig_region, admin_payload,
-            st.session_state["hybrid_rerun_nonce"],
+            enable_mlkem, enable_mldsa, attack_mode, sig_region,
+            admin_payload, tampered_text, st.session_state["hybrid_rerun_nonce"],
         )
         if st.session_state["hybrid_cache_key"] != cache_key or st.session_state["hybrid_result"] is None:
             res = run_hybrid_mitm_simulation(
@@ -1846,193 +2186,257 @@ with tab2:
         tm = hres["timings"]
         wm = hres["wire_metrics"]
 
+        # ----------------------------------------------------------------------
+        # SINGLE CLEAR VERDICT BANNER + 3-PILLAR CIA STATUS
+        # ----------------------------------------------------------------------
         if not hres["enable_mlkem"]:
             if hres["attack_blocked"]:
                 st.warning(
-                    f"**ĐẢM BẢO TOÀN VẸN NHƯNG CHƯA BẢO MẬT BÍ MẬT (chỉ có `{hres['dsa_name']}`, thiếu ML-KEM)** — "
-                    "ML-DSA từ chối gói tin bị sửa (`InvalidSignature`), nhưng bên thứ ba vẫn đọc được bản rõ do dữ liệu chưa mã hóa."
+                    f"**CHẶN ĐƯỢC SỬA ĐỔI NHƯNG LỘ BẢN RÕ** — `{hres['dsa_name']}` từ chối gói tin bị chỉnh sửa "
+                    f"(`InvalidSignature` trong {tm['dsa_verify_ms']:.3f} ms), nhưng toàn bộ nội dung gốc đã bị nghe lén do thiếu ML-KEM + AES."
                 )
             else:
                 st.warning(
-                    f"**CHƯA BẢO MẬT TÍNH BÍ MẬT (chỉ có `{hres['dsa_name']}`, thiếu ML-KEM + AES)** — "
-                    "Dữ liệu tới Server nguyên vẹn nhưng truyền ở dạng bản rõ nên bên nghe lén thụ động có thể đọc được toàn bộ nội dung."
+                    f"**LỘ TÍNH BÍ MẬT (Thiếu ML-KEM + AES)** — `{hres['dsa_name']}` xác nhận dữ liệu nguyên vẹn, "
+                    "nhưng bên nghe lén thụ động đọc được 100% bản rõ trên đường truyền."
                 )
         elif hres["compromised"]:
             st.error(
-                f"**XÂM NHẬP THÀNH CÔNG (chỉ có `{hres['kem_name']} + AES`, thiếu ML-DSA)** — "
-                "Bên tấn công tráo khóa `pk_KEM` thành công, giải mã được bản rõ và chuyển tiếp nội dung giả mạo tới Server."
+                f"**TẤN CÔNG MITM THÀNH CÔNG (Thiếu ML-DSA)** — Kẻ tấn công tráo `pk_KEM` của Server "
+                f"(`{hres['server_kem_pk_fp']}` → `{hres['wire_kem_pk_fp']}`), giải mã toàn bộ dữ liệu gốc và tiêm nội dung giả mạo tới Server."
             )
         elif hres["handshake_aborted"]:
-            st.success(
-                f"**NGĂN CHẶN TẤN CÔNG — `{hres['dsa_name']}` phát hiện giả mạo trong {tm['dsa_verify_ms']:.3f} ms** — "
-                "Client ngắt kết nối ngay tại bước xác minh chữ ký; không phát sinh dữ liệu bản rõ trên đường truyền."
-            )
-        elif hres["attack_blocked"]:
-            st.success(
-                f"**PHÁT HIỆN SỬA ĐỔI BẢN MÃ (`{hres['blocked_by']}`)** — "
-                "Bên tấn công không có khóa phiên nên làm sai lệch bản mã AES-256-GCM; Server phát hiện `InvalidTag` và hủy gói tin."
-            )
-        else:
-            st.success(
-                f"**PHIÊN TRUYỀN TIN AN TOÀN** — `{hres['kem_name']}` + AES-256 bảo mật nội dung"
-                + (f" và `{hres['dsa_name']}` xác thực danh tính Server thành công." if hres["enable_mldsa"] else " (kênh sạch, không có can thiệp tráo khóa).")
-            )
-
-        pk_kem_b = wm["pk_kem_bytes"]
-        ct_kem_b = wm["ct_kem_bytes"]
-        sig_dsa_b = wm["sig_dsa_bytes"]
-        cli_k_short = f"{hres['client_ss_hex'][:10]}..." if hres["client_ss_hex"] else "—"
-        srv_k_short = f"{hres['server_ss_hex'][:10]}..." if hres["server_ss_hex"] else "—"
-
-        if not hres["enable_mlkem"]:
-            if hres["attack_blocked"]:
-                steps_html = [
-                    (C_BLUE, "BƯỚC 1 · KÝ XÁC THỰC", f"{hres['dsa_name']} (Tắt ML-KEM)",
-                     "Client ký số lên gói tin để bảo vệ toàn vẹn, nhưng gửi ở dạng <b>bản rõ</b>.",
-                     f"Sinh chữ ký <b>{sig_dsa_b:,} B</b> ({tm['dsa_sign_ms']:.2f} ms) — dữ liệu chưa được mã hóa."),
-                    (C_AMBER, "BƯỚC 2 · NGHE LÉN BẢN RÕ", "Bên thứ ba (MITM)",
-                     "Chặn bắt gói tin trên kênh truyền; do thiếu ML-KEM + AES nên đọc trực tiếp nội dung.",
-                     "<b>Đọc được toàn bộ nội dung gốc</b> ngay khi gói tin đi qua mạng."),
-                    (C_RED, "BƯỚC 3 · CAN THIỆP GÓI TIN", "Bên thứ ba (MITM)",
-                     "Chỉnh sửa nội dung gói tin gửi sang Server nhưng không có Private Key ML-DSA để ký lại.",
-                     "Chữ ký cũ không còn hợp lệ đối với nội dung đã sửa."),
-                    (C_GREEN, "BƯỚC 4 · XÁC MINH CHỮ KÝ", f"{hres['dsa_name']} (Verify)",
-                     "Server dùng Public Key kiểm tra chữ ký trước khi xử lý gói tin.",
-                     f"Báo <b>InvalidSignature</b> ({tm['dsa_verify_ms']:.2f} ms) — từ chối gói giả, nhưng bí mật đã lộ ở Bước 2."),
-                ]
-            else:
-                steps_html = [
-                    (C_BLUE, "BƯỚC 1 · KÝ XÁC THỰC", f"{hres['dsa_name']} (Tắt ML-KEM)",
-                     "Client ký số lên gói tin để đảm bảo toàn vẹn, nhưng <b>không mã hóa nội dung</b>.",
-                     f"Gửi bản rõ kèm chữ ký <b>{sig_dsa_b:,} B</b> ({tm['dsa_sign_ms']:.2f} ms)."),
-                    (C_AMBER, "BƯỚC 2 · NGHE LÉN THỤ ĐỘNG", "Bên thứ ba (MITM)",
-                     "Chỉ nghe lén thụ động trên đường truyền (không thay đổi gói tin).",
-                     "<b>Đọc được toàn bộ bản rõ</b> do thiếu tầng mã hóa ML-KEM + AES."),
-                    (C_GREEN, "BƯỚC 3 · XÁC MINH CHỮ KÝ", f"{hres['dsa_name']} (Verify)",
-                     "Server kiểm tra chữ ký ML-DSA xác nhận nguồn gửi và tính toàn vẹn.",
-                     f"Chữ ký hợp lệ ({tm['dsa_verify_ms']:.2f} ms) — dữ liệu không bị sửa."),
-                    (C_AMBER, "BƯỚC 4 · ĐÁNH GIÁ AN NINH", "Thiếu mã hóa kênh",
-                     "Chỉ đạt Toàn vẹn &amp; Xác thực, chưa bảo vệ tính Bí mật.",
-                     "Cần kết hợp thêm <b>ML-KEM + AES-256</b> để mã hóa dữ liệu."),
-                ]
-        elif hres["compromised"]:
-            steps_html = [
-                (C_RED, "BƯỚC 1 · GỬI KHÓA CÔNG KHAI KEM", f"{hres['kem_name']} (Tắt ML-DSA)",
-                 "Server sinh khóa tạm <code>pk_KEM</code> gửi ra mạng <b>không kèm chữ ký xác thực</b>.",
-                 f"Gửi trần <b>{pk_kem_b:,} B</b> — Client chưa có cơ sở xác minh chủ sở hữu khóa."),
-                (C_RED, "BƯỚC 2 · CHẶN & THAY KHÓA", "Bên tấn công (MITM)",
-                 "Chặn <code>pk_KEM</code> của Server, thay bằng <code>pk_KEM_Adversary</code> gửi cho Client.",
-                 "Thiếu ML-DSA kiểm tra — Client <b>chấp nhận nhầm khóa của bên tấn công</b>."),
-                (C_RED, "BƯỚC 3 · TRAO KHÓA & MÃ HÓA", f"{hres['kem_name']} -> AES-256",
-                 "Client chạy Encapsulate tạo khóa AES-256 và mã hóa gói tin gửi đi.",
-                 f"Khóa <code>{cli_k_short}</code> lập với bên tấn công — bên này giải mã và sửa được nội dung."),
-                (C_RED, "BƯỚC 4 · CHUYỂN TIẾP DỮ LIỆU GIẢ", "MITM -> Server",
-                 "Bên tấn công dùng <code>pk_KEM</code> thật của Server mã hóa lại gói tin giả rồi chuyển tiếp.",
-                 f"Server giải mã (<code>{srv_k_short}</code>) và <b>tiếp nhận dữ liệu giả mạo</b> do thiếu xác thực nguồn."),
-            ]
-        elif hres["handshake_aborted"]:
-            act_txt = (
-                "Chặn và thay <code>pk_KEM_Server</code> bằng <code>pk_KEM_Adversary</code> (không có khóa bí mật ML-DSA)."
+            reason_txt = (
+                "phát hiện `pk_KEM` bị tráo đổi"
                 if hres["attack_mode"] == "mitm_kem_swap"
-                else "Giữ nguyên <code>pk_KEM</code> nhưng đảo 1 bit trong chữ ký ML-DSA trên đường truyền."
+                else "phát hiện chữ ký từ cặp khóa giả mạo không khớp Public Key Server"
+                if hres["attack_mode"] == "forged_dsa_key"
+                else "phát hiện chữ ký bị đảo 1 bit"
             )
-            steps_html = [
-                (C_BLUE, "BƯỚC 1 · TẠO KHÓA & KÝ XÁC THỰC", f"{hres['kem_name']} + {hres['dsa_name']}",
-                 "Server tạo khóa tạm <code>pk_KEM</code> và dùng <b>ML-DSA ký xác nhận</b> biên bản bắt tay.",
-                 f"Gửi <code>pk_KEM</code> ({pk_kem_b:,} B) + Chữ ký ({sig_dsa_b:,} B) trong {tm['dsa_sign_ms']:.2f} ms."),
-                (C_AMBER, "BƯỚC 2 · CAN THIỆP KÊNH TRUYỀN", "Bên tấn công (MITM)",
-                 act_txt,
-                 "Thông điệp bắt tay bị biến đổi — không còn khớp với chữ ký ML-DSA của Server."),
-                (C_GREEN, "BƯỚC 3 · XÁC MINH DANH TÍNH", f"{hres['dsa_name']} (Verify)",
-                 "Client kiểm tra chữ ký ML-DSA trên <code>pk_KEM</code> nhận được <b>trước khi đóng gói khóa</b>.",
-                 f"Báo <b>InvalidSignature</b> ({tm['dsa_verify_ms']:.2f} ms) — <b>ngắt kết nối</b>."),
-                (C_GREEN, "BƯỚC 4 · BẢO TOÀN DỮ LIỆU", "ML-KEM & AES (Chưa thực thi)",
-                 "Hủy phiên ngay tại bước bắt tay — không sinh khóa phiên, không truyền dữ liệu.",
-                 "<b>Dữ liệu rò rỉ = 0 bytes</b> — ngăn chặn đồng thời nghe lén và giả mạo."),
-            ]
+            st.success(
+                f"**PHÒNG THỦ THÀNH CÔNG TẠI BƯỚC BẮT TAY** — `{hres['dsa_name']}` {reason_txt} "
+                f"(`InvalidSignature` trong {tm['dsa_verify_ms']:.3f} ms). Client ngắt kết nối ngay, 0 byte dữ liệu bị rò rỉ."
+            )
         elif hres["attack_blocked"]:
-            steps_html = [
-                (C_BLUE, "BƯỚC 1 · BẮT TAY THÀNH CÔNG", f"{hres['kem_name']}" + (f" + {hres['dsa_name']}" if hres["enable_mldsa"] else ""),
-                 "Client &amp; Server thiết lập an toàn khóa phiên 32B chung qua ML-KEM.",
-                 f"Khóa AES-256 trùng khớp: <code>{cli_k_short}</code> (CT = {ct_kem_b:,} B)."),
-                (C_BLUE, "BƯỚC 2 · MÃ HÓA DỮ LIỆU", "AES-256-GCM",
-                 "Client dùng khóa phiên 32B mã hóa nội dung và gắn thẻ xác thực GCM Tag.",
-                 "Dữ liệu truyền trên mạng ở dạng bản mã."),
-                (C_AMBER, "BƯỚC 3 · CAN THIỆP BẢN MÃ", "Bên tấn công (MITM)",
-                 "Không có khóa phiên để giải mã nên chỉnh sửa ngẫu nhiên 1 byte trong bản mã.",
-                 "Làm sai lệch thẻ xác thực toàn vẹn (GCM Tag)."),
-                (C_GREEN, "BƯỚC 4 · GIẢI MÃ & KIỂM TRA THẺ", f"{hres['kem_name']} -> AES-256",
-                 "Server giải gói khóa phiên và kiểm tra thẻ xác thực AES-256-GCM trước khi giải mã.",
-                 "Báo <b>InvalidTag</b> — loại bỏ gói tin bị sửa, không lộ bản rõ."),
-            ]
+            st.success(
+                f"**PHÁT HIỆN CAN THIỆP BẢN MÃ (`AES-256-GCM InvalidTag`)** — Kẻ tấn công không có khóa phiên nên "
+                f"sửa trực tiếp bản mã ({hres['tampered_byte_info']}); Server hủy gói tin ngay khi kiểm tra thẻ xác thực."
+            )
         else:
-            b1_mod = f"{hres['kem_name']} + {hres['dsa_name']}" if hres["enable_mldsa"] else f"{hres['kem_name']} (Tắt ML-DSA)"
-            b1_task = "Server tạo <code>pk_KEM</code> và dùng <b>ML-DSA ký xác nhận</b> chủ sở hữu." if hres["enable_mldsa"] else "Server tạo <code>pk_KEM</code> gửi trực tiếp (kênh không có can thiệp)."
-            b2_mod = f"{hres['dsa_name']} (Verify)" if hres["enable_mldsa"] else "Bỏ qua xác minh"
-            b2_task = "Client kiểm tra chữ ký để xác thực <code>pk_KEM</code> thuộc về Server." if hres["enable_mldsa"] else "Không bật ML-DSA nên Client chấp nhận trực tiếp <code>pk_KEM</code>."
-            b2_res = f"Xác thực hợp lệ ({tm['dsa_verify_ms']:.2f} ms)." if hres["enable_mldsa"] else "Chỉ an toàn khi không có tấn công tráo khóa."
-            steps_html = [
-                (C_BLUE, "BƯỚC 1 · KHỞI TẠO PHIÊN", b1_mod, b1_task,
-                 f"<code>pk_KEM</code> = {pk_kem_b:,} B" + (f" · Chữ ký = {sig_dsa_b:,} B." if hres["enable_mldsa"] else ".")),
-                (C_GREEN if hres["enable_mldsa"] else C_AMBER, "BƯỚC 2 · XÁC THỰC SERVER", b2_mod, b2_task, b2_res),
-                (C_CYAN, "BƯỚC 3 · TRAO KHÓA & MÃ HÓA", f"{hres['kem_name']} -> AES-256",
-                 "Client chạy Encapsulate tạo khóa chung 32B, sau đó mã hóa bằng <b>AES-256-GCM</b>.",
-                 f"Sinh khóa <code>{cli_k_short}</code> ({tm['kem_encap_ms']:.2f} ms), gửi CT ({ct_kem_b:,} B) + bản mã."),
-                (C_GREEN, "BƯỚC 4 · GIẢI GÓI & GIẢI MÃ", f"{hres['kem_name']} -> AES-256",
-                 "Server chạy Decapsulate khôi phục khóa 32B rồi giải mã AES-256-GCM.",
-                 f"Khớp khóa <code>{srv_k_short}</code> ({tm['kem_decap_ms']:.2f} ms) — nhận nguyên vẹn dữ liệu gốc."),
-            ]
+            st.success(
+                f"**PHIÊN TRUYỀN TIN AN TOÀN** — `{hres['kem_name']}` + AES-256-GCM bảo vệ bí mật dữ liệu"
+                + (
+                    f" và `{hres['dsa_name']}` xác thực đúng danh tính Server (`{hres['server_dsa_pk_fp']}`)."
+                    if hres["enable_mldsa"]
+                    else " (nghe lén thụ động không giải mã được, nhưng kênh vẫn dễ tổn thương nếu có MITM tráo khóa)."
+                )
+            )
 
-        _render_flow_cards(steps_html)
+        # 3-Pillar CIA Assessment Cards
+        conf_ok = not hres["confidentiality_leaked"]
+        integ_ok = not hres["compromised"]
+        auth_ok = bool(hres["enable_mldsa"])
 
+        conf_color = C_GREEN if conf_ok else C_RED
+        conf_badge = "ĐẠT" if conf_ok else "LỘ BẢN RÕ"
+        conf_desc = (
+            "Không có dữ liệu đi ra mạng do ngắt từ bước bắt tay."
+            if hres["handshake_aborted"]
+            else f"Mã hóa đầu-cuối bởi {hres['kem_name']} + AES-256-GCM."
+            if conf_ok
+            else "MITM giải mã được bản rõ bằng khóa giả (tráo pk_KEM)."
+            if hres["compromised"]
+            else "Gửi bản rõ không mã hóa vì tắt ML-KEM + AES."
+        )
+
+        integ_color = C_GREEN if integ_ok else C_RED
+        integ_badge = "ĐẠT" if integ_ok else "BỊ GIẢ MẠO"
+        integ_desc = (
+            "Server tiếp nhận nội dung giả do MITM mã hóa lại."
+            if hres["compromised"]
+            else f"Phát hiện & chặn can thiệp bởi {hres['blocked_by']}."
+            if hres["attack_blocked"]
+            else "Dữ liệu đến Server khớp 100% với bản gốc."
+        )
+
+        auth_color = C_GREEN if auth_ok else (C_RED if hres["compromised"] else C_AMBER)
+        auth_badge = "ĐẠT" if auth_ok else "KHÔNG XÁC THỰC"
+        auth_desc = (
+            f"Client xác minh danh tính Server bằng {hres['dsa_name']}."
+            if auth_ok and hres["enable_mlkem"]
+            else f"Server xác minh chữ ký nguồn gửi bằng {hres['dsa_name']}."
+            if auth_ok
+            else "Tắt ML-DSA: Client không thể kiểm chứng chủ sở hữu pk_KEM."
+        )
+
+        cia_cols = st.columns(3)
+        for col, title, badge, desc, color in [
+            (cia_cols[0], "Tính bí mật (Confidentiality)", conf_badge, conf_desc, conf_color),
+            (cia_cols[1], "Tính toàn vẹn (Integrity)", integ_badge, integ_desc, integ_color),
+            (cia_cols[2], "Xác thực danh tính (Authentication)", auth_badge, auth_desc, auth_color),
+        ]:
+            col.markdown(
+                f'<div style="background:#0F172A;border:1px solid {color};border-left:4px solid {color};'
+                f'border-radius:8px;padding:10px 12px;margin:4px 0 12px 0;">'
+                f'<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">'
+                f'<span style="font-size:12px;font-weight:600;color:#CBD5E1;">{title}</span>'
+                f'<span style="font-size:11px;font-weight:700;color:{color};">{badge}</span></div>'
+                f'<div style="font-size:12px;color:#94A3B8;line-height:1.4;">{desc}</div></div>',
+                unsafe_allow_html=True,
+            )
+
+        # ----------------------------------------------------------------------
+        # REALISTIC 3-NODE VIEW: CLIENT -> WIRE / MITM CAPTURE -> SERVER
+        # ----------------------------------------------------------------------
         c_cli, c_mal, c_srv = st.columns(3)
         with c_cli:
-            st.markdown("**Client gửi đi (Gốc)**")
+            st.markdown("**1. Client (Người gửi)**")
             st.code(hres["original_payload_text"], language=hres["lang"])
-            if hres["client_ss_hex"]:
-                st.caption(f"Khóa AES-256 (`{hres['kem_name']}`): `{hres['client_ss_hex'][:16]}...`")
+            if hres["handshake_aborted"]:
+                cli_meta = [
+                    f"Server DSA FP (tin cậy): {hres['server_dsa_pk_fp']}",
+                    f"pk_KEM nhận từ mạng   : {hres['wire_kem_pk_fp']}",
+                    f"ML-DSA Verify         : THẤT BẠI ({tm['dsa_verify_ms']:.3f} ms)",
+                    "Hành động             : Ngắt phiên, không gửi dữ liệu",
+                ]
             elif not hres["enable_mlkem"]:
-                st.caption("Gửi bản rõ không mã hóa (chỉ kèm chữ ký ML-DSA).")
+                cli_meta = [
+                    f"Ký bởi {hres['dsa_name']} FP : {hres['server_dsa_pk_fp']}",
+                    f"Chữ ký đính kèm       : {hres['wire_sig_len']:,} B",
+                    "Mã hóa ML-KEM + AES   : TẮT (gửi bản rõ)",
+                ]
             else:
-                st.caption("Đã dừng ở Bước 3 — không sinh khóa phiên.")
+                pk_warn = " (KHÓA GIẢ!)" if hres["wire_kem_pk_fp"] != hres["server_kem_pk_fp"] else " (Khớp Server)"
+                verify_str = (
+                    f"HỢP LỆ ({tm['dsa_verify_ms']:.3f} ms)" if hres["enable_mldsa"] else "BỎ QUA (Tắt ML-DSA)"
+                )
+                cli_meta = [
+                    f"pk_KEM dùng đóng gói  : {hres['wire_kem_pk_fp']}{pk_warn}",
+                    f"ML-DSA Verify         : {verify_str}",
+                    f"Khóa AES-256 (Client) : {hres['client_ss_hex'][:20]}...",
+                ]
+            st.code("\n".join(cli_meta), language="text")
 
         with c_mal:
-            st.markdown("**Bên thứ ba trên kênh truyền (MITM)**")
-            if hres["mallory_decrypted"] is not None:
+            st.markdown("**2. Kênh mạng & MITM (Wire Capture)**")
+            if not hres["enable_mlkem"]:
                 st.code(hres["mallory_decrypted"].decode("utf-8", errors="replace"), language=hres["lang"])
-                if not hres["enable_mlkem"]:
-                    st.caption("Đọc được bản rõ do thiếu mã hóa ML-KEM + AES.")
-                else:
-                    st.caption(f"Thiết lập được khóa giả mạo: `{hres['mallory_ss_hex'][:16]}...`")
+                wire_lines = [
+                    f"[NGHE LÉN] Đọc được {len(hres['mallory_decrypted'])} B bản rõ trực tiếp trên dây mạng.",
+                    f"Chữ ký trên mạng: {hres['wire_sig_hex'][:32]}... ({hres['wire_sig_len']:,} B)",
+                ]
+                if hres["attack_mode"] == "mitm_payload":
+                    wire_lines.append("[TẤN CÔNG] Đã sửa nội dung bản rõ nhưng giữ chữ ký cũ.")
+                elif hres["attack_mode"] == "forged_dsa_key":
+                    wire_lines.append(f"[TẤN CÔNG] Sửa bản rõ & ký giả bằng khóa FP={hres['wire_dsa_pk_fp']}.")
+                elif hres["attack_mode"] == "sig_bitflip" and hres["flipped_info"]:
+                    wire_lines.append(f"[TẤN CÔNG] Đảo 1 bit chữ ký tại {hres['flipped_info']['label']}.")
+                st.code("\n".join(wire_lines), language="text")
+            elif hres["compromised"]:
+                st.code(hres["mallory_decrypted"].decode("utf-8", errors="replace"), language=hres["lang"])
+                wire_lines = [
+                    f"[TRÁO KHÓA] Server pk_KEM ({hres['server_kem_pk_fp']}) -> MITM ({hres['wire_kem_pk_fp']})",
+                    f"[PHIÊN 1: Client <-> MITM] AES: {hres['mallory_ss_hex'][:20]}... (Giải mã bản rõ)",
+                    f"[PHIÊN 2: MITM <-> Server] AES: {hres['mallory_to_server_ss_hex'][:20]}... (Tiêm gói giả)",
+                ]
+                st.code("\n".join(wire_lines), language="text")
             elif hres["handshake_aborted"]:
-                st.code("[PHIÊN BỊ HỦY TẠI BƯỚC XÁC MINH ML-DSA]\nDữ liệu thu được: 0 bytes", language="text")
-                st.caption("Kết nối bị ngắt trước khi thiết lập khóa phiên.")
+                abort_lines = [
+                    "[BẮT TAY BỊ HỦY — 0 BYTE DỮ LIỆU ỨNG DỤNG TRÊN MẠNG]",
+                    "",
+                    f"ServerHello pk_KEM gốc  : {hres['server_kem_pk_fp']}",
+                    f"ServerHello pk_KEM mạng : {hres['wire_kem_pk_fp']}",
+                ]
+                if hres["attack_mode"] == "forged_dsa_key":
+                    abort_lines.append(f"Chữ ký giả dùng khóa FP : {hres['wire_dsa_pk_fp']} != {hres['server_dsa_pk_fp']}")
+                elif hres["attack_mode"] == "sig_bitflip" and hres["flipped_info"]:
+                    abort_lines.append(f"Chữ ký bị đảo 1 bit tại : {hres['flipped_info']['label']}")
+                abort_lines.append("-> Client từ chối trước khi chạy ML-KEM Encapsulate.")
+                st.code("\n".join(abort_lines), language="text")
+                st.code(
+                    f"Chữ ký ServerHello (32B đầu): {hres['wire_sig_hex'][:32]}...\n"
+                    f"Dữ liệu bản rõ thu được     : 0 bytes",
+                    language="text",
+                )
             else:
-                st.code("[CHỈ QUAN SÁT ĐƯỢC BẢN MÃ AES-256-GCM]\nKhông giải mã được", language="text")
-                st.caption("Tính bí mật được bảo vệ bởi ML-KEM + AES.")
+                ct_preview = hres["wire_aes_ct_hex"] or ""
+                wire_pkt = [
+                    "[GÓI TIN MÃ HÓA BẮT ĐƯỢC TRÊN MẠNG — KHÔNG ĐỌC ĐƯỢC BẢN RÕ]",
+                    f"KEM CT ({wm['ct_kem_bytes']:,} B)  : {hres['wire_kem_ct_hex'][:28]}...",
+                    f"AES Nonce (12 B) : {hres['wire_aes_nonce_hex']}",
+                    f"Ciphertext ({len(ct_preview)//2} B): {ct_preview[:36]}...",
+                    f"GCM Tag (16 B)   : {hres['wire_aes_tag_hex']}",
+                ]
+                if hres["tampered_byte_info"]:
+                    wire_pkt.append(f"[CAN THIỆP MITM] : Sửa {hres['tampered_byte_info']} trong bản mã")
+                st.code("\n".join(wire_pkt), language="text")
+                st.code(
+                    f"Khóa phiên Client: Không giải được (thiếu sk_KEM Server)\n"
+                    f"Dữ liệu bản rõ thu được: 0 bytes",
+                    language="text",
+                )
 
         with c_srv:
-            st.markdown("**Dữ liệu Server tiếp nhận**")
+            st.markdown("**3. Server (Đích nhận)**")
             if hres["server_received"] is not None:
                 st.code(hres["server_received"].decode("utf-8", errors="replace"), language=hres["lang"])
                 if hres["compromised"]:
-                    st.caption("Tiếp nhận dữ liệu đã bị chỉnh sửa do thiếu xác thực ML-DSA.")
+                    srv_meta = [
+                        f"Khóa AES-256 (Server) : {hres['server_ss_hex'][:20]}...",
+                        "Đối chiếu khóa Client : KHÁC NHAU (qua Proxy MITM!)",
+                        "Trạng thái            : CHẤP NHẬN DỮ LIỆU GIẢ MẠO",
+                    ]
                 elif not hres["enable_mlkem"]:
-                    st.caption("Nội dung toàn vẹn nhưng đã bị nghe lén trên kênh truyền.")
+                    srv_meta = [
+                        f"ML-DSA Verify         : HỢP LỆ ({tm['dsa_verify_ms']:.3f} ms)",
+                        "Trạng thái            : Nhận đúng dữ liệu (nhưng đã lộ bản rõ)",
+                    ]
                 else:
-                    st.caption(f"Khớp dữ liệu gốc (Khóa `{hres['server_ss_hex'][:16]}...`)")
+                    srv_meta = [
+                        f"Khóa AES-256 (Server) : {hres['server_ss_hex'][:20]}...",
+                        "Đối chiếu khóa Client : TRÙNG KHỚP 100%",
+                        "AES-256-GCM Tag       : HỢP LỆ — Dữ liệu nguyên vẹn",
+                    ]
+                st.code("\n".join(srv_meta), language="text")
             else:
-                st.code("[ĐÃ HỦY GÓI TIN / PHIÊN]\nTừ chối xử lý dữ liệu không hợp lệ", language="text")
-                st.caption("Tính toàn vẹn được bảo vệ thành công.")
+                if hres["handshake_aborted"]:
+                    reject_box = "[KHÔNG NHẬN ĐƯỢC DỮ LIỆU]\nClient đã ngắt kết nối ngay tại bước xác minh ML-DSA."
+                    srv_meta = [
+                        f"Server pk_KEM gốc     : {hres['server_kem_pk_fp']}",
+                        "Trạng thái            : Chặn tấn công trước khi trao khóa",
+                    ]
+                elif not hres["enable_mlkem"]:
+                    reject_box = "[TỪ CHỐI GÓI TIN — InvalidSignature]\nServer hủy gói tin vì chữ ký ML-DSA không khớp nội dung."
+                    srv_meta = [
+                        f"ML-DSA Verify         : THẤT BẠI ({tm['dsa_verify_ms']:.3f} ms)",
+                        "Trạng thái            : Bảo vệ toàn vẹn (nhưng bản rõ đã lộ)",
+                    ]
+                else:
+                    reject_box = "[TỪ CHỐI GÓI TIN — AES-256-GCM InvalidTag]\nServer hủy gói tin vì thẻ xác thực bản mã không hợp lệ."
+                    srv_meta = [
+                        f"Khóa AES-256 (Server) : {hres['server_ss_hex'][:20]}...",
+                        f"Lỗi phát hiện         : {hres['tampered_byte_info']} làm hỏng GCM Tag",
+                    ]
+                st.code(reject_box, language="text")
+                st.code("\n".join(srv_meta), language="text")
 
+        # ----------------------------------------------------------------------
+        # COMPACT HANDSHAKE METRICS & WIRE TRACE
+        # ----------------------------------------------------------------------
         m1, m2, m3, m4 = st.columns(4)
         m1.metric("Tải ML-KEM (PK + CT)", f"{wm['pk_kem_bytes'] + wm['ct_kem_bytes']:,} B" if hres["enable_mlkem"] else "Tắt")
         m2.metric("Tải ML-DSA (PK + Sig)", f"{wm['pk_dsa_bytes'] + wm['sig_dsa_bytes']:,} B" if hres["enable_mldsa"] else "Tắt")
         m3.metric("Tổng tải bắt tay", f"{wm['total_handshake_bytes']:,} B")
         m4.metric("Thời gian Verify ML-DSA", f"{tm['dsa_verify_ms']:.3f} ms" if hres["enable_mldsa"] else "Tắt")
 
-        with st.expander("Nhật ký giao thức chi tiết (Protocol Trace)"):
-            st.code("\n".join(hres["timeline"]), language="shell")
+        with st.expander("Nhật ký giao thức (TLS 1.3 PQC Wire Trace)"):
+            trace_header = [
+                f"Server Transcript SHA-256: {hres['transcript_sha256_server']}...",
+                f"Client Transcript SHA-256: {hres['transcript_sha256_client']}..."
+                + (" (SAI LỆCH)" if hres["transcript_sha256_server"] != hres["transcript_sha256_client"] else " (KHỚP)"),
+                "-" * 72,
+            ]
+            st.code("\n".join(trace_header + hres["timeline"]), language="shell")
 
     # --------------------------------------------------------------------------
     # SUB-TAB 2B: MODULE-LATTICE WHITE-BOX & REJECTION SAMPLING (TEMPORARILY OFF)
@@ -2456,6 +2860,22 @@ with tab4:
                 .sign(inter_k, hash_algo)
             )
 
+            def _extract_cert_info(cert_obj: x509.Certificate, der_b: bytes) -> dict[str, Any]:
+                return {
+                    "subject": cert_obj.subject.rfc4514_string(),
+                    "issuer": cert_obj.issuer.rfc4514_string(),
+                    "serial_hex": f"0x{cert_obj.serial_number:x}",
+                    "not_before": cert_obj.not_valid_before_utc.strftime("%Y-%m-%d %H:%M:%S UTC"),
+                    "not_after": cert_obj.not_valid_after_utc.strftime("%Y-%m-%d %H:%M:%S UTC"),
+                    "sig_oid": cert_obj.signature_algorithm_oid.dotted_string,
+                    "sig_name": cert_obj.signature_algorithm_oid._name,
+                    "sig_len": len(cert_obj.signature),
+                    "sha256_fp": cert_obj.fingerprint(hashes.SHA256()).hex(),
+                    "der_len": len(der_b),
+                    "der_hex": der_b.hex(),
+                    "pem": cert_obj.public_bytes(serialization.Encoding.PEM).decode("ascii"),
+                }
+
             root_der = root_cert.public_bytes(serialization.Encoding.DER)
             inter_der = inter_cert.public_bytes(serialization.Encoding.DER)
             leaf_der = leaf_cert.public_bytes(serialization.Encoding.DER)
@@ -2470,6 +2890,11 @@ with tab4:
                 "auth_b": tls_auth_bytes,
                 "cwnd_pct": (tls_auth_bytes / 14600.0) * 100.0,
                 "mtu_pkts": int(np.ceil(tls_auth_bytes / 1460)),
+                "certs": {
+                    "Root CA": _extract_cert_info(root_cert, root_der),
+                    "Intermediate CA": _extract_cert_info(inter_cert, inter_der),
+                    "Leaf Server Cert": _extract_cert_info(leaf_cert, leaf_der),
+                },
             }
 
         st.session_state["pki_results"] = pki_out
@@ -2518,6 +2943,71 @@ with tab4:
         fig_tls.tight_layout()
         st.pyplot(fig_tls)
         plt.close(fig_tls)
+
+        st.markdown("##### Xem chi tiết Chứng chỉ X.509 thật (Root CA → Intermediate CA → Leaf Server)")
+        c_cert1, c_cert2, c_cert3 = st.columns([1.2, 1.3, 1.0])
+        with c_cert1:
+            default_idx = pki_names.index("ML-DSA-65") if "ML-DSA-65" in pki_names else 0
+            sel_cert_algo = st.selectbox("Chọn thuật toán", pki_names, index=default_idx, key="tab4_cert_algo")
+        with c_cert2:
+            sel_cert_tier = st.selectbox(
+                "Chọn cấp chứng chỉ trong chuỗi",
+                ["Leaf Server Cert", "Intermediate CA", "Root CA"],
+                index=0,
+                key="tab4_cert_tier",
+            )
+        with c_cert3:
+            cert_disp_fmt = st.radio("Định dạng hiển thị", ["PEM", "DER Hex"], horizontal=True, key="tab4_cert_fmt")
+
+        if "certs" in p[sel_cert_algo]:
+            ci = p[sel_cert_algo]["certs"][sel_cert_tier]
+            cert_meta_rows = [
+                {"Trường X.509": "Subject (Chủ thể)", "Giá trị thực tế": ci["subject"]},
+                {"Trường X.509": "Issuer (Bên cấp phát)", "Giá trị thực tế": ci["issuer"]},
+                {"Trường X.509": "Signature Algorithm OID", "Giá trị thực tế": f"{ci['sig_oid']} ({ci['sig_name']})"},
+                {"Trường X.509": "Kích thước chữ ký trong Cert", "Giá trị thực tế": f"{ci['sig_len']:,} B"},
+                {"Trường X.509": "Tổng kích thước Cert (DER)", "Giá trị thực tế": f"{ci['der_len']:,} B"},
+                {"Trường X.509": "Hiệu lực (UTC)", "Giá trị thực tế": f"{ci['not_before']}  →  {ci['not_after']}"},
+                {"Trường X.509": "Serial Number", "Giá trị thực tế": ci["serial_hex"]},
+                {"Trường X.509": "SHA-256 Fingerprint", "Giá trị thực tế": ci["sha256_fp"]},
+            ]
+            st.dataframe(cert_meta_rows, width="stretch", hide_index=True)
+
+            cert_body = ci["pem"] if cert_disp_fmt == "PEM" else ci["der_hex"]
+            st.text_area(
+                f"Chứng chỉ X.509 đầy đủ: {sel_cert_algo} — {sel_cert_tier} ({cert_disp_fmt} · {ci['der_len']:,} B DER)",
+                value=cert_body,
+                height=190,
+                key=f"tab4_cert_view_{sel_cert_algo}_{sel_cert_tier}_{cert_disp_fmt}_{ci['serial_hex'][:10]}",
+            )
+
+            full_chain_pem = (
+                p[sel_cert_algo]["certs"]["Leaf Server Cert"]["pem"]
+                + p[sel_cert_algo]["certs"]["Intermediate CA"]["pem"]
+                + p[sel_cert_algo]["certs"]["Root CA"]["pem"]
+            )
+            cdl1, cdl2 = st.columns(2)
+            with cdl1:
+                tier_slug = sel_cert_tier.lower().replace(" ", "_")
+                st.download_button(
+                    f"Tải chứng chỉ {sel_cert_tier} (.pem)",
+                    data=ci["pem"].encode("ascii"),
+                    file_name=f"{sel_cert_algo.lower().replace(' ', '_')}_{tier_slug}.pem",
+                    mime="application/x-pem-file",
+                    width="stretch",
+                    key=f"dl_one_cert_{sel_cert_algo}_{tier_slug}",
+                )
+            with cdl2:
+                st.download_button(
+                    f"Tải chuỗi 3 cấp {sel_cert_algo} (.chain.pem)",
+                    data=full_chain_pem.encode("ascii"),
+                    file_name=f"{sel_cert_algo.lower().replace(' ', '_')}_fullchain.pem",
+                    mime="application/x-pem-file",
+                    width="stretch",
+                    key=f"dl_chain_cert_{sel_cert_algo}",
+                )
+        else:
+            st.caption("Bấm lại **Dựng chuỗi X.509 & đo kích thước TLS 1.3** để xem nội dung chi tiết từng chứng chỉ.")
 
         ec_d = p["ECDSA P-256"]
         rsa_d = p["RSA-2048"]
