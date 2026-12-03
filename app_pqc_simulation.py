@@ -658,28 +658,13 @@ def trace_keygen_whitebox(dsa_name: str, xi_seed: bytes) -> dict[str, Any]:
     }
 
 
-def trace_mldsa_whitebox(
-    dsa_name: str,
-    message_bytes: bytes,
-    tamper_target: str = "none",
-    deterministic: bool = False,
+def _trace_alg7_loop(
+    scheme,
+    sk: bytes,
+    m_prime: bytes,
+    rnd: bytes,
 ) -> dict[str, Any]:
-    """
-    Execute FIPS 204 Algorithm 7 (Sign) & Algorithm 8 (Verify) transparently
-    using `dilithium_py`, recording every real Rejection Sampling iteration
-    and every verification condition (no hardcoded/simulated lattice logs).
-
-    tamper_target:
-      - 'none': verify authentic signature & message
-      - 'message': mutate 1 byte of the message before verify
-      - 'c_tilde': flip 1 bit in c_tilde region of signature
-      - 'z_bound': set a bit in z bytes to push coefficients outside/alter z
-      - 'h_hint': flip 1 bit in hint bytes
-    """
-    if not HAS_DILITHIUM_PY or dsa_name not in WHITEBOX_SCHEMES:
-        raise RuntimeError(f"dilithium_py unavailable or unsupported scheme: {dsa_name}")
-
-    scheme = WHITEBOX_SCHEMES[dsa_name]
+    """Run FIPS 204 Algorithm 7 Rejection Sampling loop and return full trace + final sig."""
     q = scheme.R.q
     z_bound = scheme.gamma_1 - scheme.beta
     r0_bound = scheme.gamma_2 - scheme.beta
@@ -687,17 +672,6 @@ def trace_mldsa_whitebox(
     omega = scheme.omega
     alpha = scheme.gamma_2 << 1
 
-    # KeyGen (real FIPS 204)
-    t0 = time.perf_counter()
-    pk, sk = scheme.keygen()
-    kg_ms = (time.perf_counter() - t0) * 1000.0
-
-    # Algorithm 2 domain separation (ctx = b"")
-    m_prime = b"\x00\x00" + message_bytes
-    rnd = bytes(32) if deterministic else os.urandom(32)
-
-    # Algorithm 7: _sign_internal with full per-attempt tracing
-    t_sign_start = time.perf_counter()
     rho, k_seed, tr, s1, s2, t0_vec = scheme._unpack_sk(sk)
     s1_hat = s1.to_ntt()
     s2_hat = s2.to_ntt()
@@ -818,14 +792,129 @@ def trace_mldsa_whitebox(
         accepted_sample = {
             "s1_poly0": _sample_poly_centered(s1, q, 8),
             "y_poly0": _sample_poly_centered(y, q, 8),
+            "w1_poly0": _sample_poly_centered(w1, q, 8),
             "c_poly": _centered_coeffs(c, q)[:16],
             "z_poly0": _sample_poly_centered(z, q, 8),
             "c_tilde_hex": c_tilde.hex(),
+            "rho_prime_hex": rho_prime.hex(),
             "hint_weight": h_weight,
         }
         break
 
+    return {
+        "mu": mu,
+        "tr": tr,
+        "rho_prime": rho_prime,
+        "attempt_logs": attempt_logs,
+        "total_attempts": attempt,
+        "aborts": attempt - 1,
+        "accepted_sample": accepted_sample,
+        "sig_bytes": sig_bytes,
+    }
+
+
+def inspect_tab1_sign_detail(
+    dsa_name: str,
+    pub_raw: bytes,
+    xi_seed: bytes,
+    sig_bytes: bytes,
+    message_bytes: bytes,
+) -> dict[str, Any] | None:
+    """
+    Inspect the real OpenSSL signature (tr, mu, c_tilde, z, h norms) paired with
+    an Algorithm 7 white-box attempt trace on the exact Tab 1 key seed `xi_seed`.
+    """
+    if not HAS_DILITHIUM_PY or dsa_name not in WHITEBOX_SCHEMES:
+        return None
+    scheme = WHITEBOX_SCHEMES[dsa_name]
+    q = scheme.R.q
+    z_bound = scheme.gamma_1 - scheme.beta
+    m_prime = b"\x00\x00" + message_bytes
+
+    # Giải nén trực tiếp chữ ký thật vừa được OpenSSL sinh ra
+    tr_ossl = scheme._h(pub_raw, 64)
+    mu_ossl = scheme._h(tr_ossl + m_prime, 64)
+    c_tilde_ossl, z_ossl, h_ossl = scheme._unpack_sig(sig_bytes)
+    c_ossl = scheme.R.sample_in_ball(c_tilde_ossl, scheme.tau)
+    z_norm_ossl = _vector_inf_norm(z_ossl, q)
+    h_sum_ossl = h_ossl.sum_hint()
+
+    # Trace số vòng lặp Rejection Sampling thực tế trên đúng Seed ξ của Tab 1
+    _, sk_wb = scheme._keygen_internal(xi_seed)
+    loop_res = _trace_alg7_loop(scheme, sk_wb, m_prime, os.urandom(32))
+
+    return {
+        "q": q,
+        "k": scheme.k,
+        "l": scheme.l,
+        "gamma_1": scheme.gamma_1,
+        "gamma_2": scheme.gamma_2,
+        "beta": scheme.beta,
+        "tau": scheme.tau,
+        "z_bound": z_bound,
+        "omega": scheme.omega,
+        "tr_hex": tr_ossl.hex(),
+        "mu_hex": mu_ossl.hex(),
+        "c_tilde_bytes_len": scheme.c_tilde_bytes,
+        "c_tilde_hex": c_tilde_ossl.hex(),
+        "c_coeffs_head": _centered_coeffs(c_ossl, q)[:16],
+        "z_norm_inf": z_norm_ossl,
+        "z_coeffs_head": _sample_poly_centered(z_ossl, q, 6),
+        "h_sum": h_sum_ossl,
+        "y_coeffs_head": loop_res["accepted_sample"]["y_poly0"][:6],
+        "w1_coeffs_head": loop_res["accepted_sample"]["w1_poly0"][:6],
+        "rho_prime_hex": loop_res["accepted_sample"]["rho_prime_hex"],
+        "wb_attempts": loop_res["total_attempts"],
+        "wb_aborts": loop_res["aborts"],
+        "wb_logs": loop_res["attempt_logs"],
+    }
+
+
+def trace_mldsa_whitebox(
+    dsa_name: str,
+    message_bytes: bytes,
+    tamper_target: str = "none",
+    deterministic: bool = False,
+) -> dict[str, Any]:
+    """
+    Execute FIPS 204 Algorithm 7 (Sign) & Algorithm 8 (Verify) transparently
+    using `dilithium_py`, recording every real Rejection Sampling iteration
+    and every verification condition (no hardcoded/simulated lattice logs).
+
+    tamper_target:
+      - 'none': verify authentic signature & message
+      - 'message': mutate 1 byte of the message before verify
+      - 'c_tilde': flip 1 bit in c_tilde region of signature
+      - 'z_bound': set a bit in z bytes to push coefficients outside/alter z
+      - 'h_hint': flip 1 bit in hint bytes
+    """
+    if not HAS_DILITHIUM_PY or dsa_name not in WHITEBOX_SCHEMES:
+        raise RuntimeError(f"dilithium_py unavailable or unsupported scheme: {dsa_name}")
+
+    scheme = WHITEBOX_SCHEMES[dsa_name]
+    q = scheme.R.q
+    z_bound = scheme.gamma_1 - scheme.beta
+    r0_bound = scheme.gamma_2 - scheme.beta
+    omega = scheme.omega
+    alpha = scheme.gamma_2 << 1
+
+    # KeyGen (real FIPS 204)
+    t0 = time.perf_counter()
+    pk, sk = scheme.keygen()
+    kg_ms = (time.perf_counter() - t0) * 1000.0
+
+    # Algorithm 2 domain separation (ctx = b"")
+    m_prime = b"\x00\x00" + message_bytes
+    rnd = bytes(32) if deterministic else os.urandom(32)
+
+    # Algorithm 7: _sign_internal with full per-attempt tracing
+    t_sign_start = time.perf_counter()
+    loop_res = _trace_alg7_loop(scheme, sk, m_prime, rnd)
     sign_ms = (time.perf_counter() - t_sign_start) * 1000.0
+    sig_bytes = loop_res["sig_bytes"]
+    attempt = loop_res["total_attempts"]
+    attempt_logs = loop_res["attempt_logs"]
+    accepted_sample = loop_res["accepted_sample"]
 
     # Cross-check with OpenSSL native verifier before tampering!
     openssl_pub = ML_DSA_PUB_CLASSES[dsa_name].from_public_bytes(pk)
@@ -1771,6 +1860,9 @@ with tab1:
             wrong_pub = mod_info["cls"].generate().public_key()
             signed_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             sha256_orig = hashlib.sha256(sign_payload).hexdigest()
+            sign_detail = inspect_tab1_sign_detail(
+                mod_info["name"], k["pub_raw"], k["priv_raw"], sig_bytes, sign_payload
+            )
 
             st.session_state["tab1_sig"] = {
                 "key_tag": key_tag,
@@ -1784,6 +1876,7 @@ with tab1:
                 "signed_at": signed_at,
                 "sig": sig_bytes,
                 "sign_ms": sign_med_ms,
+                "sign_detail": sign_detail,
                 "pub_raw": k["pub_raw"],
                 "priv_raw": k["priv_raw"],
                 "sk_expanded_bytes": bytes.fromhex(tr["sk_expanded_hex"]) if tr else k["priv_raw"],
@@ -2129,6 +2222,54 @@ with tab1:
             ("h (Hint)", layout_s["h_tail"], C_GREEN),
         ])
 
+        sd = sig_state.get("sign_detail")
+        if sd is not None:
+            with st.expander(f"Sign chi tiết — Quy trình bên trong FIPS 204 Algorithm 7 ({mod_info['name']})", expanded=True):
+                _render_flow_cards([
+                    (
+                        C_BLUE,
+                        "BƯỚC 1 · BĂM KHÓA & THÔNG ĐIỆP (μ)",
+                        "SHAKE-256 (Alg 7.1–7.2)",
+                        "Ghép <code>tr = H(PK)</code> với thông điệp mở rộng <code>M' = 0x00||0x00||M</code> và trộn <code>K || rnd</code>.",
+                        f"<code>tr</code> = <code>{sd['tr_hex'][:12]}...</code> · <code>μ</code> = <code>{sd['mu_hex'][:12]}...</code>.",
+                    ),
+                    (
+                        C_CYAN,
+                        "BƯỚC 2 · MẶT NẠ y & CAM KẾT w",
+                        "ExpandMask &amp; A·y",
+                        "Sinh vector mặt nạ ngẫu nhiên <b>y</b> cho vòng <code>κ</code>, tính <code>w = A·y</code> và trích bit cao <code>w₁</code>.",
+                        f"Mẫu <code>y[0]</code>: <code>{sd['y_coeffs_head']}</code> · <code>w₁[0]</code>: <code>{sd['w1_coeffs_head']}</code>.",
+                    ),
+                    (
+                        C_AMBER,
+                        "BƯỚC 3 · THỬ THÁCH c̃ &amp; PHẢN HỒI z",
+                        "Fiat-Shamir (z = y + c·s₁)",
+                        "Băm <code>c̃ = H(μ || w₁)</code> → đa thức thưa <code>c</code> ∈ {-1,0,1}; trộn khóa bí mật <b>s₁</b> thành <b>z</b>.",
+                        f"<code>c̃</code> = <code>{sd['c_tilde_hex'][:12]}...</code> · <code>z[0]</code> = <code>{sd['z_coeffs_head']}</code>.",
+                    ),
+                    (
+                        C_GREEN,
+                        "BƯỚC 4 · LỌC BIÊN (REJECTION SAMPLING)",
+                        f"||z||_∞ &lt; γ₁ - β ({sd['wb_attempts']} lượt)",
+                        "Kiểm tra biên <code>||z||_∞</code>, <code>||r₀||_∞</code>, <code>||c·t₀||_∞</code> và <code>sum(h) ≤ ω</code> để không lộ <b>s₁</b>.",
+                        f"Chữ ký thật: <code>||z||_∞ = {sd['z_norm_inf']:,} &lt; {sd['z_bound']:,}</code> · <code>sum(h) = {sd['h_sum']} ≤ {sd['omega']}</code>.",
+                    ),
+                ])
+                st.code(
+                    f"tr = SHAKE-256(PK, 64B)     : {sd['tr_hex'][:64]}...\n"
+                    f"μ  = SHAKE-256(tr || M',64B): {sd['mu_hex'][:64]}...\n"
+                    f"c̃  ({sd['c_tilde_bytes_len']} B, từ σ thật)      : {sd['c_tilde_hex']}\n"
+                    f"Đa thức thưa c (16 hệ số đầu): {sd['c_coeffs_head']}  (tổng τ={sd['tau']} phần tử ±1)\n"
+                    f"Biên phản hồi ||z||_∞ (σ thật): {sd['z_norm_inf']:,}  <  γ₁ - β = {sd['z_bound']:,}  (ĐẠT)\n"
+                    f"Trọng số Hint sum(h) (σ thật) : {sd['h_sum']}  ≤  ω = {sd['omega']}  (ĐẠT)",
+                    language="text",
+                )
+                st.caption(
+                    f"Theo dõi vòng lặp Rejection Sampling bằng `dilithium_py` trên cùng Seed `ξ` & thông điệp vừa ký "
+                    f"({sd['wb_attempts']} lượt thử, {sd['wb_aborts']} lần ABORT trước khi ACCEPT — OpenSSL C không xuất log các vòng bị hủy nội bộ):"
+                )
+                st.dataframe(sd["wb_logs"], width="stretch", hide_index=True)
+
         with st.expander("Xem chi tiết Chữ ký σ, Public Key & Private Key (Hex / Base64 / PEM)", expanded=False):
             fmt = st.radio(
                 "Định dạng hiển thị",
@@ -2144,6 +2285,31 @@ with tab1:
                 height=95,
                 key=f"tab1_sig_out_{key_tag}_{fmt}",
             )
+            c_part = sig_bytes[:layout_s["c_tilde"]]
+            z_part = sig_bytes[layout_s["c_tilde"]:len(sig_bytes) - layout_s["h_tail"]]
+            h_part = sig_bytes[len(sig_bytes) - layout_s["h_tail"]:]
+            sp1, sp2, sp3 = st.columns(3)
+            with sp1:
+                st.text_area(
+                    f"1) c̃ Challenge (Byte 0–{layout_s['c_tilde'] - 1} · {len(c_part)} B)",
+                    value=c_part.hex(),
+                    height=85,
+                    key=f"tab1_sig_ct_{key_tag}",
+                )
+            with sp2:
+                st.text_area(
+                    f"2) z Vector phản hồi (Byte {layout_s['c_tilde']}–{len(sig_bytes) - layout_s['h_tail'] - 1} · {len(z_part):,} B)",
+                    value=z_part.hex(),
+                    height=85,
+                    key=f"tab1_sig_z_{key_tag}",
+                )
+            with sp3:
+                st.text_area(
+                    f"3) h Hint (Byte {len(sig_bytes) - layout_s['h_tail']}–{len(sig_bytes) - 1} · {len(h_part)} B)",
+                    value=h_part.hex(),
+                    height=85,
+                    key=f"tab1_sig_h_{key_tag}",
+                )
 
             col_kout_pub, col_kout_sk = st.columns(2)
             with col_kout_pub:
